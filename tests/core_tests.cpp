@@ -232,13 +232,23 @@ void service_rollback() {
 
 void catalog_and_runner() {
     std::set<std::string> ids;
+    const auto& categories = action_categories();
+    expect(std::set<std::string>(categories.begin(), categories.end()).size() == categories.size(), "Unique category names");
     for (const auto& action : catalog()) {
         expect(ids.insert(action.id).second, "Unique action ID");
         expect(!action.source.empty() && !action.warning.empty(), "Action source and consequences");
+        expect(std::find(categories.begin(), categories.end(), action.category) != categories.end(), "Every action has a selectable category: " + action.id);
         for (const auto& effect : {action.performance, action.ram, action.disk, action.ux})
             expect((effect.level == "low" || effect.level == "medium" || effect.level == "high") &&
                 !effect.description.empty(), "Four explained impact levels");
     }
+    for (const auto& category : categories)
+        expect(std::any_of(catalog().begin(), catalog().end(), [&](const auto& action) { return action.category == category; }),
+            "Every category has actions: " + category);
+    expect(find_action("hypr-no-blur").category == "Hyprland" &&
+        find_action("kde-no-blur").category == "KDE Plasma" &&
+        find_action("gnome-no-animations").category == "GNOME", "Desktop environments have separate categories");
+    expect(find_action("cpu-performance").category != find_action("usb-autosuspend").category, "CPU and power options are separated");
     expect(run_command({"hnight-command-does-not-exist"}).code == 127, "Missing external dependency has explicit error");
     const auto result = run_command({"printf", "%s", "$(echo unsafe);literal"});
     expect(result.code == 0 && result.output == "$(echo unsafe);literal", "Arguments bypass the shell");
@@ -320,13 +330,31 @@ void batch_execution() {
         if (id == "two") throw std::runtime_error("step failure");
         return "done";
     }, [&](std::size_t index, const BatchStep& step) { final[index] = step.status; }, [] { return false; });
-    expect(executed == std::vector<std::string>({"one", "two"}), "Batch stops after first error");
-    expect(final[0] == StepStatus::Done && final[1] == StepStatus::Failed && final[2] == StepStatus::Skipped, "Batch reports explicit outcomes");
+    expect(executed == std::vector<std::string>({"one", "two", "three"}), "Batch continues after a failed action");
+    expect(final[0] == StepStatus::Done && final[1] == StepStatus::Failed && final[2] == StepStatus::Done, "Later success does not erase earlier failure");
+    executed.clear();
+    execute_batch(steps, [&](const std::string& id, bool) -> std::string {
+        executed.push_back(id);
+        if (id == "one") throw 42;
+        if (id == "two") throw std::runtime_error("second error");
+        return "done";
+    }, [&](std::size_t index, const BatchStep& step) { final[index] = step.status; }, [] { return false; });
+    expect(executed.size() == 3 && final[0] == StepStatus::Failed && final[1] == StepStatus::Failed &&
+        final[2] == StepStatus::Done, "Batch continues after both unknown and standard exceptions");
     bool stop = false;
     executed.clear();
     execute_batch(steps, [&](const std::string& id, bool) { executed.push_back(id); stop = true; return "done"; },
         [&](std::size_t index, const BatchStep& step) { final[index] = step.status; }, [&] { return stop; });
     expect(executed.size() == 1 && final[1] == StepStatus::Skipped, "Stop request finishes current action then skips rest");
+    stop = false;
+    executed.clear();
+    execute_batch(steps, [&](const std::string& id, bool) -> std::string {
+        executed.push_back(id);
+        stop = true;
+        throw std::runtime_error("failure while stop was requested");
+    }, [&](std::size_t index, const BatchStep& step) { final[index] = step.status; }, [&] { return stop; });
+    expect(executed.size() == 1 && final[0] == StepStatus::Failed && final[1] == StepStatus::Skipped &&
+        final[2] == StepStatus::Skipped, "Explicit user stop still takes priority after a failure");
 }
 
 void writeback_restore() {

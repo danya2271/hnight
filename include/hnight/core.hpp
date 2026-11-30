@@ -74,6 +74,7 @@ struct Action {
     std::string conflict_group = {};
 };
 const std::vector<Action>& catalog();
+const std::vector<std::string>& action_categories();
 const Action& find_action(const std::string& id);
 std::string describe(const Action& action);
 

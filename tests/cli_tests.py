@@ -26,6 +26,9 @@ check(["--version"], True, "hnight " + version)
 check(["--help"], True, "--apply")
 actions = check(["list"], True, "disable-cups")
 assert "Производительность | ОЗУ | Диск | UX" in actions.stdout
+assert "ID | Категория |" in actions.stdout
+check(["show", "hypr-no-blur"], True, "Категория: Hyprland")
+check(["show", "cpu-performance"], True, "Категория: CPU")
 check(["tui"], False, "TUI")
 check(["--unknown"], False)
 check(["apply"], False)

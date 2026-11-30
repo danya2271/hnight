@@ -69,9 +69,21 @@ try:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 140, 0, 0))
     read_until(fd, "Логических CPU")
     os.write(fd, b"\x1b[C")
-    read_until(fd, "disable-cups")
+    read_until(fd, "enable-irqbalance")
+    # Categories are selectable in a compact dropdown, with desktop environments
+    # separated. Returning to All restores grouped options.
+    os.write(fd, b"\tc\r")
+    read_until(fd, "Категории оптимизаций")
+    os.write(fd, b"\x1b[F\r")
+    desktop = read_until(fd, "hypr-no-animations")
+    assert "Hyprland (5)" in desktop.decode(), "Hyprland is a separate category with its count"
+    assert "GNOME: отключение анимаций" not in desktop.decode(), "Category excludes unrelated desktop options"
+    os.write(fd, b"c\r")
+    read_until(fd, "Категории оптимизаций")
+    os.write(fd, b"\x1b[H\r")
+    read_until(fd, "[Все (74)]", absent="Категории оптимизаций")
     # Filter by ID, then stage two network options without touching the host.
-    os.write(fd, b"\t/tcp-\r")
+    os.write(fd, b"/tcp-\r")
     read_until(fd, "tcp-bbr")
     os.write(fd, b"\x1b[B")
     read_until(fd, "tcp-mtu-probing")
@@ -105,17 +117,19 @@ try:
     reset_y, reset_row = next((y, row) for y, row in enumerate(lines) if "[Сбросить]" in row)
     click(reset_row.index("[Сбросить]") + 3, reset_y)
     read_until(fd, "Выбор сброшен.")
-    # The linked test driver simulates execution, so the progress UI is tested
-    # with a success and failure while actual sysctl/hardware values stay intact.
-    os.write(fd, b"\x1b[A\x1b[H\x1b[B \x1b[B \t\r")
+    # Simulate success, failure and then another success: an action after the
+    # error must still run, with zero skips and no host changes.
+    os.write(fd, b"\x1b[A\x1b[H\x1b[B \x1b[B \x1b[B \t\r")
     read_until(fd, "Проверка плана и подтверждение")
     os.write(fd, b"\t\r")
     read_until(fd, "Применение выбранных настроек")
-    completed = read_until(fd, "Выполнение завершено с ошибкой")
-    assert "Готово: 1" in completed.decode() and "Ошибки: 1" in completed.decode(), "Exactly the two selected options must run"
+    completed = read_until(fd, "Выполнение завершено с ошибками")
+    assert "Готово: 2" in completed.decode() and "Ошибки: 1" in completed.decode(), "Action after failure must still succeed"
+    assert "Пропущено: 0" in completed.decode(), "Errors must not skip later actions"
     assert "TCP Fast Open" in completed.decode(), "Execution queue must match the filtered selection"
+    assert "без slow start" in completed.decode(), "Step following the failed option remains in the queue"
     os.write(fd, b"\x1b")
-    read_until(fd, "Применить (2)", absent="Выполнение завершено")
+    read_until(fd, "Применить (3)", absent="Выполнение завершено")
     # Empty search result is handled without accidentally selecting an action.
     os.write(fd, b"/xxxxxxxx\r ")
     read_until(fd, "Нет подходящих опций")
@@ -147,7 +161,7 @@ try:
     else:
         raise AssertionError("TUI did not exit after q")
     assert all(path.read_text() == original for path, original in original_sysctls.items()), "Staging choices must not mutate sysctls"
-    print("PASS: FTXUI filters, keyboard/mouse switches, plan, refresh/reset, live progress/error, empty search, resize; sysctls unchanged")
+    print("PASS: FTXUI categories, grouped options, filters, switches, progress continues after errors, empty search, resize; sysctls unchanged")
 finally:
     os.close(fd)
     try:

@@ -43,8 +43,19 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
     for (const auto& action : catalog()) entries.push_back(action.title);
     std::vector<std::size_t> visible(catalog().size());
     std::iota(visible.begin(), visible.end(), 0);
-    std::vector<std::string> categories{"Все", "Службы", "CPU и питание", "Диски", "Память", "Сеть", "Рабочий стол"};
+    std::vector<std::string> categories{"Все"};
+    categories.insert(categories.end(), action_categories().begin(), action_categories().end());
+    std::vector<std::string> category_labels;
+    for (const auto& name : categories) {
+        const auto count = name == "Все" ? catalog().size() :
+            static_cast<std::size_t>(std::count_if(catalog().begin(), catalog().end(),
+                [&](const Action& action) { return action.category == name; }));
+        category_labels.push_back(name + " (" + std::to_string(count) + ")");
+    }
     int category = 0;
+    int category_cursor = 0;
+    bool category_open = false;
+    std::string category_label = category_labels.front();
     std::string query;
     bool only_available = false;
     std::vector<OptimizationSwitch> switches(catalog().size());
@@ -122,17 +133,23 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
     auto filter = [&] {
         const auto previous = visible.empty() ? std::size_t{0} : index_of_selection();
         visible.clear(); entries.clear();
-        for (std::size_t i = 0; i < catalog().size(); ++i) {
-            const auto& action = catalog()[i];
-            if (category != 0 && action.category != categories[static_cast<std::size_t>(category)]) continue;
-            if (only_available && !switches[i].available) continue;
-            if (!query.empty() && (action.title + " " + action.id + " " + action.description).find(query) == std::string::npos) continue;
-            visible.push_back(i); entries.push_back(action.title);
+        for (const auto& group : action_categories()) {
+            if (category != 0 && group != categories[static_cast<std::size_t>(category)]) continue;
+            for (std::size_t i = 0; i < catalog().size(); ++i) {
+                const auto& action = catalog()[i];
+                if (action.category != group) continue;
+                if (only_available && !switches[i].available) continue;
+                if (!query.empty() && (action.title + " " + action.id + " " + action.description).find(query) == std::string::npos) continue;
+                visible.push_back(i); entries.push_back(action.title);
+            }
         }
         const auto found = std::find(visible.begin(), visible.end(), previous);
         selected = found == visible.end() ? 0 : static_cast<int>(found - visible.begin());
         if (visible.empty()) entries.emplace_back("Нет подходящих опций");
+        category_label = category_labels.at(static_cast<std::size_t>(category));
     };
+    filter();
+    selected = 0;
     std::function<void(const std::vector<std::size_t>&)> begin_batch;
     auto display = [&](const std::string& text, std::function<void()> continuation = {}) {
         log_lines.clear();
@@ -192,6 +209,9 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
         auto row = hbox({text(entry.active ? " › " : "   ") | color(Color::Cyan), label,
             text(changed ? " * " : "   ") | color(Color::Yellow), control, text(" ")});
         if (entry.focused) row |= focus;
+        if (category == 0 && (entry.index == 0 ||
+            catalog()[visible[static_cast<std::size_t>(entry.index - 1)]].category != catalog()[index].category))
+            return vbox({text(" " + catalog()[index].category) | bold | color(Color::Cyan), row});
         return row;
     };
     auto action_menu = Menu(&entries, &selected, action_option);
@@ -220,16 +240,11 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
     auto apply = Button(&apply_label, [&] { guarded([&] {
         const auto indices = changes();
         if (indices.empty()) { status = "Нет выбранных изменений. Переключите нужные тумблеры."; return; }
-        for (const auto index : indices) {
-            if (!executor && !catalog()[index].user_scope && geteuid() != 0) {
-                display("Системные опции требуют sudo hnight. Настройки рабочего стола применяются без sudo. Выбор сохранён."); return;
-            }
-        }
         std::string summary = "Изменений: " + std::to_string(indices.size()) + "\n\n";
         for (const auto index : indices)
             summary += std::string(switches[index].chosen ? "ВКЛ  " : "ОТКАТ  ") + catalog()[index].title +
                 "\n" + catalog()[index].ux.description + '\n';
-        display(summary + "\nПосле подтверждения откроется очередь выполнения. При ошибке оставшиеся действия будут пропущены.",
+        display(summary + "\nПосле подтверждения откроется очередь выполнения. Ошибка одного действия не мешает применению остальных.",
             [&, indices] { begin_batch(indices); });
     }); }, action_button_style);
     auto reset = Button("Сбросить", [&] {
@@ -244,6 +259,7 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
     int action_button_index = 0;
     auto action_buttons = Container::Horizontal({apply, preview, reset, details, reload}, &action_button_index);
     Component search;
+    Component category_menu;
     action_buttons |= CatchEvent([&](Event event) {
         if ((event == Event::TabReverse && action_button_index == 0) ||
             (event == Event::Tab && action_button_index == 4) || event == Event::ArrowUp) {
@@ -254,6 +270,9 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
     });
     action_menu |= CatchEvent([&](Event event) {
         if (event == Event::Character('/')) { search->TakeFocus(); return true; }
+        if (event == Event::Character('c') || event == Event::Character("с")) {
+            category_menu->TakeFocus(); return true;
+        }
         if (event == Event::Tab) { apply->TakeFocus(); return true; }
         if (event == Event::TabReverse) { tabs_menu->TakeFocus(); return true; }
         if (event == Event::Character(' ') || event == Event::Return) {
@@ -280,11 +299,26 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
         }
         return false;
     });
-    MenuOption category_option = MenuOption::Horizontal();
-    category_option.on_change = filter;
-    auto category_menu = Menu(&categories, &category, category_option);
+    auto category_choices = Menu(&category_labels, &category_cursor);
+    auto choose_category = [&] {
+        category = category_cursor;
+        filter();
+        category_open = false;
+        action_menu->TakeFocus();
+    };
+    category_choices |= CatchEvent([&](Event event) {
+        if (event == Event::Return || event == Event::Character(' ')) { choose_category(); return true; }
+        return false;
+    });
+    category_menu = Button(&category_label, [&] {
+        category_cursor = category;
+        category_open = true;
+        category_choices->TakeFocus();
+    }, action_button_style);
     category_menu |= CatchEvent([&](Event event) {
-        if (event == Event::Tab || event == Event::ArrowDown) { action_menu->TakeFocus(); return true; }
+        if (event == Event::Tab || (!category_open && event == Event::ArrowDown)) {
+            category_open = false; filter(); action_menu->TakeFocus(); return true;
+        }
         return false;
     });
     InputOption search_option;
@@ -324,10 +358,11 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
             paragraph(current.empty() ? action.warning : current) | dim | size(HEIGHT, LESS_THAN, 2)
         });
         return vbox({
-            category_menu->Render(),
+            hbox({text("Категория: "), category_menu->Render() | flex,
+                text("Показано: " + std::to_string(visible.size())) | dim}),
             hbox({text("Поиск: "), search->Render() | flex, text("  "), available_only->Render()}),
             text("ВКЛ — применить оптимизацию; ВЫКЛ — вернуть сохранённые настройки.") | dim,
-            text("Пробел/Enter — тумблер. / — поиск. Tab — кнопки. * — не применено.") | dim,
+            text("Пробел — тумблер. c — категории. / — поиск. Tab — кнопки. * — выбор.") | dim,
             separator(),
             action_menu->Render() | vscroll_indicator | frame | flex | reflect(action_list_box),
             separator(),
@@ -500,7 +535,7 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
             if (detail.size() > 280) detail = detail.substr(0, 280) + "…";
         }
         return vbox({
-            text(batch_running ? "Применение выбранных настроек" : failed ? "Выполнение завершено с ошибкой" : "Выполнение завершено") | bold,
+            text(batch_running ? "Применение выбранных настроек" : failed ? "Выполнение завершено с ошибками" : "Выполнение завершено") | bold,
             hbox({gauge(fraction) | flex | color(failed ? Color::Red : Color::Cyan),
                 text("  " + std::to_string(finished) + " / " + std::to_string(batch_steps.size()))}),
             text("Готово: " + std::to_string(complete) + "   Ошибки: " + std::to_string(failed) + "   Пропущено: " + std::to_string(skipped)),
@@ -513,6 +548,24 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
     });
     root_view |= Modal(progress_view, &progress_shown);
     root_view |= Modal(dialog_view, &modal_shown);
+    auto category_confirm = Button("Выбрать", choose_category, action_button_style);
+    auto category_cancel = Button("Отмена", [&] {
+        category_open = false; action_menu->TakeFocus();
+    }, action_button_style);
+    auto category_controls = Container::Horizontal({category_confirm, category_cancel});
+    category_choices |= CatchEvent([&](Event event) {
+        if (event == Event::Tab) { category_controls->TakeFocus(); return true; }
+        return false;
+    });
+    auto category_content = Container::Vertical({category_choices, category_controls});
+    auto category_dialog = Renderer(category_content, [&] {
+        return vbox({
+            text("Категории оптимизаций") | bold,
+            separator(), category_choices->Render() | vscroll_indicator | frame | flex,
+            separator(), category_controls->Render()
+        }) | size(WIDTH, LESS_THAN, 46) | size(HEIGHT, LESS_THAN, 21) | border;
+    });
+    root_view |= Modal(category_dialog, &category_open);
     begin_batch = [&](const std::vector<std::size_t>& indices) {
         if (batch_worker.joinable()) batch_worker.join();
         batch_steps.clear(); batch_titles.clear(); progress_selected = 0;
@@ -556,6 +609,9 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
             if (event == Event::Character('q')) return true;
         }
         if (event == Event::Escape && modal_shown) { modal_shown = false; pending = {}; return true; }
+        if (event == Event::Escape && category_open) {
+            category_open = false; filter(); action_menu->TakeFocus(); return true;
+        }
         if (event == Event::Escape) { tabs_menu->TakeFocus(); return true; }
         if (event == Event::Character('q') && !modal_shown && tab != 2 && !search->Focused()) { app.Exit(); return true; }
         return false;

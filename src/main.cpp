@@ -90,10 +90,12 @@ int main(int argc, char** argv) {
         if (apply && command != "clean" && command != "apply" && command != "undo" && command != "service")
             throw std::runtime_error("--apply неприменим к этой команде");
         if (command == "list") {
-            std::cout << "ID | Производительность | ОЗУ | Диск | UX | Действие\n";
-            for (const auto& action : catalog())
-                std::cout << action.id << " | " << action.performance.level << " | " << action.ram.level
-                    << " | " << action.disk.level << " | " << action.ux.level << " | " << action.title << '\n';
+            std::cout << "ID | Категория | Производительность | ОЗУ | Диск | UX | Действие\n";
+            for (const auto& category : action_categories())
+                for (const auto& action : catalog())
+                    if (action.category == category)
+                        std::cout << action.id << " | " << action.category << " | " << action.performance.level << " | " << action.ram.level
+                            << " | " << action.disk.level << " | " << action.ux.level << " | " << action.title << '\n';
             return 0;
         }
         if (command == "audit") {

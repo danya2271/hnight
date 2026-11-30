@@ -1,5 +1,6 @@
 #include "hnight/core.hpp"
 
+#include <algorithm>
 #include <sstream>
 #include <stdexcept>
 
@@ -109,9 +110,44 @@ const std::vector<Action>& catalog() {
           if (item.id == "enable-fstrim" || item.id == "enable-logrotate") item.category = "Диски";
       }
       extend_catalog(items);
+      const std::map<std::string, std::vector<std::string>> groups{
+          {"Устройства и печать", {"disable-cups", "disable-cups-browsed", "disable-bluetooth",
+              "disable-modemmanager", "disable-saned", "disable-colord", "disable-bolt"}},
+          {"Сетевые службы", {"disable-avahi", "disable-xrdp", "disable-sshd", "disable-zerotier",
+              "disable-samba", "disable-winbind", "disable-nfs-server", "disable-rpcbind"}},
+          {"Контейнеры и VM", {"disable-docker", "disable-libvirt"}},
+          {"Обновления и пакеты", {"disable-packagekit", "disable-fwupd-refresh",
+              "disable-snapd", "disable-flatpak-updates"}},
+          {"Загрузка системы", {"disable-nm-wait-online", "disable-networkd-wait-online"}},
+          {"Логи и индексация", {"enable-logrotate", "disable-locate-index"}},
+          {"CPU", {"enable-irqbalance"}},
+          {"Сеть и TCP", {"disable-nic-tuning"}},
+          {"GNOME", {"disable-gnome-remote", "disable-localsearch"}},
+          {"KDE Plasma", {"disable-kdeconnect"}}
+      };
+      for (auto& item : items) {
+          if (item.category == "Службы") item.category = "Фоновые службы";
+          if (item.category == "Сеть") item.category = "Сеть и TCP";
+          if (item.category == "CPU и питание")
+              item.category = item.id.starts_with("cpu-") || item.id.starts_with("intel-") ? "CPU" : "Энергосбережение";
+          if (item.id.starts_with("gnome-")) item.category = "GNOME";
+          if (item.id.starts_with("kde-")) item.category = "KDE Plasma";
+          if (item.id.starts_with("hypr-")) item.category = "Hyprland";
+          for (const auto& [category, ids] : groups)
+              if (std::find(ids.begin(), ids.end(), item.id) != ids.end()) item.category = category;
+      }
       return items;
     }();
     return actions;
+}
+
+const std::vector<std::string>& action_categories() {
+    static const std::vector<std::string> categories{
+        "CPU", "Энергосбережение", "Диски", "Память", "Сеть и TCP", "Сетевые службы",
+        "Устройства и печать", "Контейнеры и VM", "Фоновые службы", "Обновления и пакеты",
+        "Загрузка системы", "Логи и индексация", "GNOME", "KDE Plasma", "Hyprland"
+    };
+    return categories;
 }
 
 const Action& find_action(const std::string& id) {
