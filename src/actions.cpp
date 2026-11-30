@@ -100,7 +100,9 @@ Snapshot decode(const Action& action, const std::string& data) {
             // Canonical systemd aliases may differ from names in the catalog.
             if (key.empty() || key.find('/') != std::string::npos || key.front() == '-') throw std::runtime_error("Неверное имя unit в снимке");
             snapshot.units.emplace(key, std::move(unit));
-        } else if (type == "sysctl" && action.settings.contains(key)) snapshot.settings.emplace(key, value);
+        } else if (type == "sysctl" && (action.settings.contains(key) ||
+                   (action.id == "vm-writeback-bounded" && (key == "vm.dirty_ratio" || key == "vm.dirty_background_ratio"))))
+            snapshot.settings.emplace(key, value);
         else throw std::runtime_error("Неизвестная запись состояния");
     }
     input >> std::ws;
@@ -141,7 +143,13 @@ std::string sysctl_file(const Action& action) {
 }
 
 void restore_settings(const Snapshot& snapshot, const Runner& runner) {
-    for (const auto& [key, value] : snapshot.settings) checked(runner, {"sysctl", "-w", key + "=" + value});
+    for (const auto& [key, value] : snapshot.settings) {
+        if (key == "vm.dirty_bytes" && value == "0" && snapshot.settings.contains("vm.dirty_ratio")) continue;
+        if (key == "vm.dirty_background_bytes" && value == "0" && snapshot.settings.contains("vm.dirty_background_ratio")) continue;
+        if (key == "vm.dirty_ratio" && snapshot.settings.contains("vm.dirty_bytes") && snapshot.settings.at("vm.dirty_bytes") != "0") continue;
+        if (key == "vm.dirty_background_ratio" && snapshot.settings.contains("vm.dirty_background_bytes") && snapshot.settings.at("vm.dirty_background_bytes") != "0") continue;
+        checked(runner, {"sysctl", "-w", key + "=" + value});
+    }
 }
 } // namespace
 
@@ -190,6 +198,11 @@ std::map<std::string, Unit> inspect_units(const std::vector<std::string>& names,
 }
 
 std::string availability(const Action& action, const Runner& runner) {
+    if (extended_kind(action.kind)) {
+        auto engine = engine_for(action);
+        engine.runner = runner;
+        return tweak_details(action, engine);
+    }
     if (action.kind == Kind::Manual) return "Справка; автоматическое применение недоступно";
     if (!action.units.empty()) {
         const auto units = inspect_units(action.units, runner);
@@ -222,13 +235,21 @@ std::string plan_action(const Action& action, const Runner& runner) {
         output += "\nПлан: сохранить состояния units; enable --now. Маскированные units требуют ручного решения.\n";
     if (action.kind == Kind::Sysctl)
         output += "\nПлан: сохранить текущие значения; создать отдельный /etc/sysctl.d/99-zz-hnight-" + action.id + ".conf; sysctl -w только указанных ключей.\n";
+    if (extended_kind(action.kind))
+        output += "\nПлан: сохранить каждое исходное значение; изменить только перечисленные параметры. ВЫКЛ восстановит снимок.\n";
     return output + "\nЭто предварительный просмотр; изменений нет.\n";
 }
 
 std::string Engine::apply(const Action& action) {
+    if (extended_kind(action.kind)) return apply_tweak(action, *this);
     root_check(require_root);
     if (action.kind == Kind::Manual) throw std::runtime_error("Это справочная запись; автоматического действия нет");
     Lock lock(state_dir);
+    if (!action.conflict_group.empty()) {
+        for (const auto& other : catalog())
+            if (other.id != action.id && other.conflict_group == action.conflict_group && fs::exists(state_dir / (other.id + ".state")))
+                throw std::runtime_error("Сначала откатите конфликтующий профиль: " + other.id);
+    }
     const auto state = state_dir / (action.id + ".state");
     if (fs::exists(state) || fs::is_symlink(state)) throw std::runtime_error("Действие уже сохранено. Сначала undo " + action.id);
     Snapshot snapshot;
@@ -263,6 +284,14 @@ std::string Engine::apply(const Action& action) {
             (void)value;
             snapshot.settings[key] = sysctl_value(runner, key);
         }
+        if (action.id == "vm-writeback-bounded") {
+            snapshot.settings["vm.dirty_ratio"] = sysctl_value(runner, "vm.dirty_ratio");
+            snapshot.settings["vm.dirty_background_ratio"] = sysctl_value(runner, "vm.dirty_background_ratio");
+        }
+        const auto reason = tweak_unavailable(action, *this);
+        if (!reason.empty()) throw std::runtime_error(reason);
+        if (action.id == "vm-map-count" && std::stoull(snapshot.settings.at("vm.max_map_count")) > 1048576)
+            throw std::runtime_error("Текущий max_map_count уже выше целевого; снижение лимита не требуется.");
     }
     write_new(state, encode(action, snapshot)); // Persist rollback data before the first mutation.
     bool created_config = false;
@@ -298,6 +327,7 @@ std::string Engine::apply(const Action& action) {
 }
 
 std::string Engine::undo(const Action& action) {
+    if (extended_kind(action.kind)) return undo_tweak(action, *this);
     root_check(require_root);
     Lock lock(state_dir);
     const auto state = state_dir / (action.id + ".state");

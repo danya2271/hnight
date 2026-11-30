@@ -24,6 +24,7 @@ void help() {
         "  --days N         Age in days: 1..3650, default 7\n"
         "  --keep N         Pacman package versions to keep: 1..100, default 3\n\n"
         "Mutations require --apply or a TUI confirmation. Run system changes as root.\n"
+        "Desktop changes require the owning session, without sudo.\n"
         "User cache cleanup must be run without sudo. Cache deletion has no undo.\n";
 }
 
@@ -98,7 +99,7 @@ int main(int argc, char** argv) {
         if (command == "audit") {
             std::cout << host_report(inspect_host()) << "\nСлужбы из каталога:\n";
             std::vector<std::string> names;
-            for (const auto& action : catalog()) names.insert(names.end(), action.units.begin(), action.units.end());
+            for (const auto& action : catalog()) if (!action.user_scope) names.insert(names.end(), action.units.begin(), action.units.end());
             const auto units = inspect_units(names, run_command);
             for (const auto& [name, unit] : units) {
                 if (name != unit.id || unit.load == "not-found") continue;
@@ -111,10 +112,10 @@ int main(int argc, char** argv) {
         if (command == "show" || command == "plan" || command == "apply" || command == "undo") {
             const auto& action = find_action(positional[1]);
             if (command == "undo") {
-                if (apply) std::cout << Engine{}.undo(action);
-                else std::cout << "План отката: " << action.id << "\nСнимок /var/lib/hnight/" << action.id
+                if (apply) std::cout << engine_for(action).undo(action);
+                else std::cout << "План отката: " << action.id << "\nСнимок " << engine_for(action).state_dir.string() << '/' << action.id
                     << ".state; восстановление прежних значений и состояний units.\nДля выполнения добавьте --apply.\n";
-            } else if (command == "apply" && apply) std::cout << Engine{}.apply(action);
+            } else if (command == "apply" && apply) std::cout << engine_for(action).apply(action);
             else std::cout << plan_action(action, run_command);
             return 0;
         }

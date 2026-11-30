@@ -90,11 +90,18 @@ Result run_command(const Command& args) {
     std::vector<char*> argv;
     for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
     argv.push_back(nullptr);
-    std::array environment{
+    std::vector<std::string> environment{
         std::string("PATH=/usr/sbin:/usr/bin:/sbin:/bin"), std::string("LC_ALL=C"),
         std::string("SYSTEMD_PAGER="), std::string("SYSTEMD_COLORS=0"),
         std::string("SYSTEMD_PAGERSECURE=1"), std::string("TERM=dumb")
     };
+    if (geteuid() != 0) {
+        for (const char* key : {"HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                               "WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE",
+                               "XDG_CURRENT_DESKTOP", "KDE_FULL_SESSION", "KDE_SESSION_VERSION"}) {
+            if (const auto* value = std::getenv(key)) environment.push_back(std::string(key) + "=" + value);
+        }
+    }
     std::vector<char*> env;
     for (auto& item : environment) env.push_back(item.data());
     env.push_back(nullptr);

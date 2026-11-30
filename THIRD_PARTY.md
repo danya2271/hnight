@@ -46,11 +46,13 @@ revision `be36dd461fefd4eb887e7d71ed442b01e0d48c49`. Реализация hnight
 | `logrotate-setup.sh` | Включение штатного `logrotate.timer`, без пользовательского shell/postrotate |
 | `linux-vds-net-tweaks.sh` | Отдельное действие BBR с проверкой доступности в ядре |
 | `linux-gaming-net-tweaks.sh` | Отдельные MTU probing, TCP Fast Open, отключение автоприменения `extreme-nic-tune` |
-| `setup_powersave_tweaks.sh`, `setup_nvidia_oc.sh`, `brutal_install_dkms.sh` | Справочная запись о рисках аппаратных настроек |
-| `setup_touchpad.sh`, `agentio.sh` | Предметные настройки устройств и установка софта: вне первой версии |
+| `setup_powersave_tweaks.sh` | Конкретные CPUFreq/EPP, PCIe ASPM, SATA link power и USB runtime PM с индивидуальным откатом |
+| `setup_touchpad.sh` | Hyprland: disable_while_typing и tap-to-click |
+| `setup_nvidia_oc.sh`, `brutal_install_dkms.sh` | Разгон/напряжения/MSR требуют конкретных пределов оборудования, универсальные значения не подставляются |
+| `agentio.sh` | Установка стороннего ПО остаётся вне каталога оптимизаций |
 
 Автоматически не перенесены глобальное увеличение сетевых буферов/лимитов, изменение
-GRUB, напряжений, MSR, частот, принудительный ASPM и отключение flow control на всех NIC.
+GRUB, напряжений, MSR, разгонных частот, принудительный ASPM и отключение flow control на всех NIC.
 Для таких действий нужны профиль оборудования и отдельные измерения.
 
 ## Системный toolchain

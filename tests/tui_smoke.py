@@ -70,13 +70,14 @@ try:
     read_until(fd, "Логических CPU")
     os.write(fd, b"\x1b[C")
     read_until(fd, "disable-cups")
-    # Move into the list, then choose two sysctl options present even without
-    # host services in CI. Merely changing switches must never execute them.
-    os.write(fd, b"\t\x1b[F\x1b[A")
-    read_until(fd, "tcp-fastopen")
+    # Filter by ID, then stage two network options without touching the host.
+    os.write(fd, b"\t/tcp-\r")
+    read_until(fd, "tcp-bbr")
+    os.write(fd, b"\x1b[B")
+    read_until(fd, "tcp-mtu-probing")
     os.write(fd, b" ")
     read_until(fd, "Применить (1)")
-    os.write(fd, b"\x1b[A\r")
+    os.write(fd, b"\x1b[B\r")
     read_until(fd, "Применить (2)")
     os.write(fd, b"\t\x1b[C\r")
     read_until(fd, "Результат / план")
@@ -92,10 +93,10 @@ try:
     # An empty Apply is a no-op.
     os.write(fd, b"\x1b[D\x1b[D\r")
     read_until(fd, "Нет выбранных изменений.")
-    # Read-only hardware guidance has no working switch.
-    os.write(fd, b"\x1b[Z\x1b[F ")
-    unavailable = read_until(fd, "Справочная опция")
-    lines = screen_lines(unavailable)
+    # Switches stay right-aligned after filtering and support real mouse events.
+    os.write(fd, b"\x1b[Z\x1b[F")
+    filtered = read_until(fd, "tcp-slow-start-idle")
+    lines = screen_lines(filtered)
     switch_y, switch_row = next((y, row) for y, row in enumerate(lines) if "TCP Fast Open" in row)
     switch_x = switch_row.index("[ ВЫКЛ ]")
     assert switch_x > 0.8 * len(switch_row), "Switch must be aligned at the right edge"
@@ -104,10 +105,26 @@ try:
     reset_y, reset_row = next((y, row) for y, row in enumerate(lines) if "[Сбросить]" in row)
     click(reset_row.index("[Сбросить]") + 3, reset_y)
     read_until(fd, "Выбор сброшен.")
+    # The linked test driver simulates execution, so the progress UI is tested
+    # with a success and failure while actual sysctl/hardware values stay intact.
+    os.write(fd, b"\x1b[A\x1b[H\x1b[B \x1b[B \t\r")
+    read_until(fd, "Проверка плана и подтверждение")
+    os.write(fd, b"\t\r")
+    read_until(fd, "Применение выбранных настроек")
+    completed = read_until(fd, "Выполнение завершено с ошибкой")
+    assert "Готово: 1" in completed.decode() and "Ошибки: 1" in completed.decode(), "Exactly the two selected options must run"
+    assert "TCP Fast Open" in completed.decode(), "Execution queue must match the filtered selection"
+    os.write(fd, b"\x1b")
+    read_until(fd, "Применить (2)", absent="Выполнение завершено")
+    # Empty search result is handled without accidentally selecting an action.
+    os.write(fd, b"/xxxxxxxx\r ")
+    read_until(fd, "Нет подходящих опций")
+    os.write(fd, b"\x1b")
+    read_until(fd, "Оптимизации")
     # Check a narrow terminal and close the result before quitting.
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 85, 0, 0))
     os.kill(pid, signal.SIGWINCH)
-    read_until(fd, "Применить (0)", columns=85)
+    read_until(fd, "Применить (", columns=85)
     os.write(fd, b"\x1b")
     # Escape is an ambiguous key prefix; allow the parser to resolve it.
     deadline = time.monotonic() + 0.3
@@ -130,7 +147,7 @@ try:
     else:
         raise AssertionError("TUI did not exit after q")
     assert all(path.read_text() == original for path, original in original_sysctls.items()), "Staging choices must not mutate sysctls"
-    print("PASS: FTXUI right-aligned switches, keyboard/mouse, batch plan, refresh/reset, unavailable option, resize; sysctls unchanged")
+    print("PASS: FTXUI filters, keyboard/mouse switches, plan, refresh/reset, live progress/error, empty search, resize; sysctls unchanged")
 finally:
     os.close(fd)
     try:

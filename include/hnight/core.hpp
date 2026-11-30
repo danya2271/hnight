@@ -55,7 +55,7 @@ struct Impact {
     std::string level;
     std::string description;
 };
-enum class Kind { DisableUnits, EnableUnits, Sysctl, Manual };
+enum class Kind { DisableUnits, EnableUnits, Sysctl, Manual, Sysfs, GSettings, KConfig, Hyprland, DisableUserUnits };
 struct Action {
     std::string id;
     std::string title;
@@ -69,6 +69,9 @@ struct Action {
     std::vector<std::string> units;
     std::map<std::string, std::string> settings;
     std::string warning;
+    std::string category = "Службы";
+    bool user_scope = false;
+    std::string conflict_group = {};
 };
 const std::vector<Action>& catalog();
 const Action& find_action(const std::string& id);
@@ -91,9 +94,31 @@ struct Engine {
     fs::path sysctl_dir = "/etc/sysctl.d";
     Runner runner = run_command;
     bool require_root = true;
+    fs::path sysfs_root = "/sys";
     std::string apply(const Action& action);
     std::string undo(const Action& action);
 };
+Engine engine_for(const Action& action);
+fs::path user_state_path();
+void extend_catalog(std::vector<Action>& actions);
+bool extended_kind(Kind kind);
+std::string tweak_unavailable(const Action& action, const Engine& engine);
+std::string tweak_details(const Action& action, const Engine& engine);
+std::string apply_tweak(const Action& action, const Engine& engine);
+std::string undo_tweak(const Action& action, const Engine& engine);
+Runner user_runner(const Runner& runner);
+
+enum class StepStatus { Waiting, Running, Done, Failed, Skipped };
+struct BatchStep {
+    std::string id;
+    bool enable = true;
+    StepStatus status = StepStatus::Waiting;
+    std::string detail = {};
+};
+using BatchExecutor = std::function<std::string(const std::string&, bool)>;
+void execute_batch(std::vector<BatchStep> steps, const BatchExecutor& execute,
+                   const std::function<void(std::size_t, const BatchStep&)>& notify,
+                   const std::function<bool()>& stop);
 
 struct CleanStats {
     std::uint64_t files = 0;
@@ -109,5 +134,5 @@ struct CleanupReport {
 CleanupReport clean(const Config& config, bool system, bool apply, const Runner& runner = run_command);
 fs::path default_config_path();
 fs::path user_cache_path();
-int tui(Config config, fs::path config_path);
+int tui(Config config, fs::path config_path, BatchExecutor executor = {});
 } // namespace hnight

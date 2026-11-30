@@ -244,6 +244,114 @@ void catalog_and_runner() {
     expect(result.code == 0 && result.output == "$(echo unsafe);literal", "Arguments bypass the shell");
     expect(run_command({"false"}).code == 1, "Child exit status propagated");
 }
+
+void hardware_and_desktop_rollback() {
+    Temp temp;
+    FakeSystem fake;
+    auto instance = engine(temp, fake);
+    instance.sysfs_root = temp.path / "sys";
+    const auto policy = instance.sysfs_root / "devices/system/cpu/cpufreq/policy0";
+    put(policy / "scaling_governor", "schedutil\n");
+    put(policy / "scaling_available_governors", "schedutil performance powersave\n");
+    expect(tweak_unavailable(find_action("cpu-performance"), instance).empty(), "Supported CPU governor detected");
+    instance.apply(find_action("cpu-performance"));
+    expect(trim(read_text(policy / "scaling_governor")) == "performance", "CPU governor changed");
+    rejects([&] { instance.apply(find_action("cpu-schedutil")); }, "Conflicting CPU profiles rejected");
+    instance.undo(find_action("cpu-performance"));
+    expect(trim(read_text(policy / "scaling_governor")) == "schedutil", "CPU governor restored");
+    instance.apply(find_action("cpu-performance"));
+    const auto snapshot_path = instance.state_dir / "cpu-performance.state";
+    const auto complete = read_text(snapshot_path);
+    put(snapshot_path, complete.substr(0, complete.size() - 4));
+    rejects([&] { instance.undo(find_action("cpu-performance")); }, "Truncated hardware snapshot rejected");
+    expect(trim(read_text(policy / "scaling_governor")) == "performance", "Corrupt snapshot never changes hardware");
+    put(snapshot_path, complete);
+    const auto boot = trim(read_text("/proc/sys/kernel/random/boot_id"));
+    auto previous_boot = complete;
+    previous_boot.replace(previous_boot.find(boot), boot.size(), "previous-boot");
+    put(snapshot_path, previous_boot);
+    instance.undo(find_action("cpu-performance"));
+    expect(trim(read_text(policy / "scaling_governor")) == "performance", "Prior boot snapshot never writes into current boot");
+    expect(!fs::exists(snapshot_path), "Prior boot runtime snapshot removed");
+    put(policy / "scaling_governor", "schedutil\n");
+    put(policy / "scaling_available_governors", "schedutil\n");
+    rejects([&] { instance.apply(find_action("cpu-performance")); }, "Unsupported governor rejected before mutation");
+    expect(!fs::exists(instance.state_dir / "cpu-performance.state"), "Unsupported tweak has no snapshot");
+    expect(!tweak_unavailable(find_action("io-nvme-none"), instance).empty(), "Missing hardware hidden");
+
+    std::map<std::string, std::string> desktop{{"enable-animations", "true"}, {"remember-recent-files", "true"}};
+    std::string fail_key;
+    instance.runner = [&](const Command& command) -> Result {
+        if (command[0] != "gsettings") throw std::runtime_error("Unexpected desktop command");
+        const auto& key = command.at(3);
+        if (command[1] == "writable") return {0, "true"};
+        if (command[1] == "get") return {0, desktop.at(key)};
+        if (key == fail_key && command.at(4) == "false") { fail_key.clear(); return {1, "injected"}; }
+        desktop[key] = command.at(4); return {};
+    };
+    const auto action = find_action("gnome-no-animations");
+    instance.apply(action);
+    expect(desktop["enable-animations"] == "false", "GNOME key applied");
+    desktop["enable-animations"] = "'external'";
+    rejects([&] { instance.undo(action); }, "External desktop edits prevent overwrite");
+    desktop["enable-animations"] = "false";
+    instance.undo(action);
+    expect(desktop["enable-animations"] == "true", "Desktop original restored");
+    auto composite = action;
+    composite.id = "test-desktop-partial";
+    composite.settings["org.gnome.desktop.privacy|remember-recent-files"] = "false";
+    fail_key = "remember-recent-files";
+    rejects([&] { instance.apply(composite); }, "Partial desktop failure reported");
+    expect(desktop["enable-animations"] == "true" && desktop["remember-recent-files"] == "true", "Partial desktop mutation rolled back");
+    expect(!fs::exists(instance.state_dir / "test-desktop-partial.state"), "Automatic desktop rollback removes snapshot");
+
+    Command received;
+    auto scoped = user_runner([&](const Command& command) -> Result { received = command; return {}; });
+    scoped({"systemctl", "stop", "test.service"});
+    expect(received == Command({"systemctl", "--user", "stop", "test.service"}), "User service scope propagated");
+}
+
+void batch_execution() {
+    std::vector<BatchStep> steps{{"one"}, {"two"}, {"three"}};
+    std::vector<std::string> executed;
+    std::map<std::size_t, StepStatus> final;
+    execute_batch(steps, [&](const std::string& id, bool) {
+        executed.push_back(id);
+        if (id == "two") throw std::runtime_error("step failure");
+        return "done";
+    }, [&](std::size_t index, const BatchStep& step) { final[index] = step.status; }, [] { return false; });
+    expect(executed == std::vector<std::string>({"one", "two"}), "Batch stops after first error");
+    expect(final[0] == StepStatus::Done && final[1] == StepStatus::Failed && final[2] == StepStatus::Skipped, "Batch reports explicit outcomes");
+    bool stop = false;
+    executed.clear();
+    execute_batch(steps, [&](const std::string& id, bool) { executed.push_back(id); stop = true; return "done"; },
+        [&](std::size_t index, const BatchStep& step) { final[index] = step.status; }, [&] { return stop; });
+    expect(executed.size() == 1 && final[1] == StepStatus::Skipped, "Stop request finishes current action then skips rest");
+}
+
+void writeback_restore() {
+    Temp temp;
+    FakeSystem fake;
+    fake.settings = {{"vm.dirty_background_bytes", "0"}, {"vm.dirty_background_ratio", "3"},
+                     {"vm.dirty_bytes", "0"}, {"vm.dirty_ratio", "10"}};
+    const auto original = fake.settings;
+    auto instance = engine(temp, fake);
+    instance.runner = [&](const Command& command) {
+        auto result = fake(command);
+        if (result.code == 0 && command[0] == "sysctl" && command[1] == "-w") {
+            const auto equal = command[2].find('=');
+            const auto key = command[2].substr(0, equal);
+            const auto counterpart = key.ends_with("_bytes") ? key.substr(0, key.size() - 6) + "_ratio" :
+                key.substr(0, key.size() - 6) + "_bytes";
+            fake.settings[counterpart] = "0"; // Linux couples bytes/ratio writes.
+        }
+        return result;
+    };
+    instance.apply(find_action("vm-writeback-bounded"));
+    expect(fake.settings["vm.dirty_bytes"] == "268435456" && fake.settings["vm.dirty_ratio"] == "0", "Writeback bytes applied");
+    instance.undo(find_action("vm-writeback-bounded"));
+    expect(fake.settings == original, "Writeback undo restores original ratio mode and values");
+}
 } // namespace
 
 int main() {
@@ -253,6 +361,9 @@ int main() {
         sysctl_rollback();
         service_rollback();
         catalog_and_runner();
+        hardware_and_desktop_rollback();
+        batch_execution();
+        writeback_restore();
         std::cout << "PASS: " << assertions << " assertions (configuration, safe cleanup, transactional rollback, process execution)\n";
         return 0;
     } catch (const std::exception& error) {

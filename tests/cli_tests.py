@@ -40,7 +40,9 @@ check(["undo", "disable-cups"], True, "План отката")
 check(["service", "enable"], True, "Предварительный")
 check(["service", "unknown"], False)
 check(["list", "--apply"], False)
-check(["plan", "manual-hardware"], True, "Справочная")
+check(["plan", "manual-hardware"], False, "Неизвестное")
+for action in ("cpu-performance", "gnome-no-animations", "kde-no-blur", "hypr-no-blur", "vm-writeback-bounded"):
+    check(["plan", action], True)
 with tempfile.TemporaryDirectory(prefix="hnight-cli-") as temporary:
     directory = Path(temporary)
     missing = directory / "missing"

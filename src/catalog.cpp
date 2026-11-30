@@ -19,7 +19,8 @@ Action service(std::string id, std::string title, std::string description,
 } // namespace
 
 const std::vector<Action>& catalog() {
-    static const std::vector<Action> actions{
+    static const std::vector<Action> actions = [] {
+      std::vector<Action> items{
         service("disable-cups", "Отключение печати (CUPS)", "Остановить печать и автозапуск по socket/path. Подходит системе без принтеров.",
             {"cups.path", "cups.socket", "cups.service"}, low("Меньше фоновых пробуждений; заметно главным образом при печати."),
             low("Освобождается память демона CUPS."), high("Печать, в том числе с других машин, перестанет работать.")),
@@ -101,14 +102,15 @@ const std::vector<Action>& catalog() {
             low("Эффект обычно невелик."), low("Прямого эффекта нет."),
             medium("Некоторые сети/middlebox несовместимы; возможны проблемы подключения."),
             scripts + "/linux-gaming-net-tweaks.sh", Kind::Sysctl, {},
-            {{"net.ipv4.tcp_fastopen", "3"}}, "Экспериментальное сетевое действие; применяйте отдельно от других настроек."},
-        {"manual-hardware", "Аппаратные твики из скриптов (справка)", "Undervolt/overclock, PCIe ASPM force/off, NVMe APST и массовый powertop --auto-tune требуют проверки конкретного оборудования.",
-            high("Возможны как выигрыш, так и падение производительности/стабильности."),
-            low("Прямой выигрыш ОЗУ обычно отсутствует."), high("Ошибки питания/разгона могут привести к сбоям ввода-вывода."),
-            high("Риск зависаний, отключения USB, перегрева и роста энергопотребления."),
-            scripts + "/setup_powersave_tweaks.sh; setup_nvidia_oc.sh; brutal_install_dkms.sh",
-            Kind::Manual, {}, {}, "Справочная запись: изменение GRUB, MSR, напряжений и частот автоматически не выполняется."}
-    };
+            {{"net.ipv4.tcp_fastopen", "3"}}, "Экспериментальное сетевое действие; применяйте отдельно от других настроек."}
+      };
+      for (auto& item : items) {
+          if (item.kind == Kind::Sysctl) item.category = "Сеть";
+          if (item.id == "enable-fstrim" || item.id == "enable-logrotate") item.category = "Диски";
+      }
+      extend_catalog(items);
+      return items;
+    }();
     return actions;
 }
 
@@ -119,7 +121,8 @@ const Action& find_action(const std::string& id) {
 
 std::string describe(const Action& action) {
     std::ostringstream out;
-    out << action.id << " — " << action.title << '\n' << action.description << '\n';
+    out << action.id << " — " << action.title << "\nКатегория: " << action.category
+        << " · " << (action.user_scope ? "пользователь, без sudo" : "система, sudo") << '\n' << action.description << '\n';
     for (const auto& [label, impact] : std::vector<std::pair<std::string, Impact>>{
              {"Производительность", action.performance}, {"ОЗУ", action.ram}, {"Диск", action.disk}, {"UX", action.ux}})
         out << label << ": " << impact.level << " — " << impact.description << '\n';

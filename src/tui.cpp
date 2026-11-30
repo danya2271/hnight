@@ -6,9 +6,13 @@
 #include <ftxui/component/event.hpp>
 #include <ftxui/component/mouse.hpp>
 #include <ftxui/dom/elements.hpp>
+#include <algorithm>
+#include <atomic>
 #include <functional>
+#include <numeric>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <unistd.h>
 
 namespace hnight {
@@ -27,15 +31,22 @@ ftxui::Element impact_badge(const std::string& label, const Impact& value) {
 }
 } // namespace
 
-int tui(Config config, fs::path config_path) {
+int tui(Config config, fs::path config_path, BatchExecutor executor) {
     using namespace ftxui;
     auto app = App::Fullscreen();
     app.TrackMouse(true);
+    app.ForceHandleCtrlC(false);
     const auto host = inspect_host();
     int tab = 0, selected = 0, log_selected = 0;
     std::vector<std::string> tabs{"Система", "Оптимизации", "Очистка", "systemd"};
     std::vector<std::string> entries;
     for (const auto& action : catalog()) entries.push_back(action.title);
+    std::vector<std::size_t> visible(catalog().size());
+    std::iota(visible.begin(), visible.end(), 0);
+    std::vector<std::string> categories{"Все", "Службы", "CPU и питание", "Диски", "Память", "Сеть", "Рабочий стол"};
+    int category = 0;
+    std::string query;
+    bool only_available = false;
     std::vector<OptimizationSwitch> switches(catalog().size());
     std::vector<Box> switch_boxes(catalog().size());
     Box action_list_box;
@@ -47,6 +58,13 @@ int tui(Config config, fs::path config_path) {
     std::vector<std::string> log_lines;
     std::function<void()> pending;
     std::map<std::string, Unit> units;
+    bool progress_shown = false, batch_running = false;
+    int progress_selected = 0;
+    std::vector<BatchStep> batch_steps;
+    std::vector<std::string> batch_titles;
+    std::atomic<bool> stop_batch{false};
+    std::jthread batch_worker;
+    auto index_of_selection = [&] { return visible.empty() ? std::size_t{0} : visible.at(static_cast<std::size_t>(selected)); };
 
     auto changes = [&] {
         std::vector<std::size_t> result;
@@ -59,7 +77,7 @@ int tui(Config config, fs::path config_path) {
     };
     auto refresh = [&] {
         std::vector<std::string> names;
-        for (const auto& action : catalog()) names.insert(names.end(), action.units.begin(), action.units.end());
+        for (const auto& action : catalog()) if (!action.user_scope) names.insert(names.end(), action.units.begin(), action.units.end());
         std::string inspection_error;
         try { units = inspect_units(names, run_command); }
         catch (const std::exception& error) { units.clear(); inspection_error = error.what(); }
@@ -68,16 +86,21 @@ int tui(Config config, fs::path config_path) {
             const auto& action = catalog()[i];
             const bool edited = state.chosen != state.applied;
             std::error_code error;
-            const auto snapshot = fs::symlink_status(Engine{}.state_dir / (action.id + ".state"), error);
+            const auto snapshot = fs::symlink_status(engine_for(action).state_dir / (action.id + ".state"), error);
+            if (executor && error == std::errc::permission_denied) error.clear(); // Isolated UI driver never mutates the host.
             state.applied = fs::is_regular_file(snapshot);
             state.available = action.kind != Kind::Manual;
             state.unavailable_reason.clear();
             if (action.kind == Kind::Manual) state.unavailable_reason = "Справочная опция: автоматическое изменение недоступно.";
+            else if (action.user_scope && geteuid() == 0)
+                state.unavailable_reason = "Настройка владельца сеанса: запустите hnight без sudo.";
             else if (error && error != std::errc::no_such_file_or_directory)
                 state.unavailable_reason = "Не удалось проверить сохранённое состояние. Запустите sudo hnight.";
             else if (fs::is_symlink(snapshot))
                 state.unavailable_reason = "Файл состояния заменён ссылкой; проверьте его вручную.";
-            else if (!state.applied && !action.units.empty()) {
+            else if (extended_kind(action.kind) || action.kind == Kind::Sysctl) {
+                if (!state.applied) state.unavailable_reason = tweak_unavailable(action, engine_for(action));
+            } else if (!state.applied && !action.units.empty()) {
                 if (!inspection_error.empty()) state.unavailable_reason = "Не удалось прочитать состояние systemd.";
                 else {
                     bool installed = false;
@@ -96,6 +119,21 @@ int tui(Config config, fs::path config_path) {
             ? std::string("Переключения выполнятся после «Применить».") : inspection_error);
     };
     refresh();
+    auto filter = [&] {
+        const auto previous = visible.empty() ? std::size_t{0} : index_of_selection();
+        visible.clear(); entries.clear();
+        for (std::size_t i = 0; i < catalog().size(); ++i) {
+            const auto& action = catalog()[i];
+            if (category != 0 && action.category != categories[static_cast<std::size_t>(category)]) continue;
+            if (only_available && !switches[i].available) continue;
+            if (!query.empty() && (action.title + " " + action.id + " " + action.description).find(query) == std::string::npos) continue;
+            visible.push_back(i); entries.push_back(action.title);
+        }
+        const auto found = std::find(visible.begin(), visible.end(), previous);
+        selected = found == visible.end() ? 0 : static_cast<int>(found - visible.begin());
+        if (visible.empty()) entries.emplace_back("Нет подходящих опций");
+    };
+    std::function<void(const std::vector<std::size_t>&)> begin_batch;
     auto display = [&](const std::string& text, std::function<void()> continuation = {}) {
         log_lines.clear();
         std::istringstream stream(text);
@@ -130,13 +168,17 @@ int tui(Config config, fs::path config_path) {
         auto& state = switches.at(index);
         if (!state.available) { status = state.unavailable_reason; return; }
         state.chosen = !state.chosen;
+        if (state.chosen && !catalog()[index].conflict_group.empty()) {
+            for (std::size_t i = 0; i < switches.size(); ++i)
+                if (i != index && catalog()[i].conflict_group == catalog()[index].conflict_group) switches[i].chosen = false;
+        }
         update_count();
         status = "Не применено: " + std::to_string(changes().size()) + ". Выберите остальные опции и нажмите «Применить».";
     };
     MenuOption action_option;
-    action_option.on_enter = [&] { toggle(static_cast<std::size_t>(selected)); };
     action_option.entries_option.transform = [&](const EntryState& entry) {
-        const auto index = static_cast<std::size_t>(entry.index);
+        if (visible.empty()) return text("  Нет подходящих опций") | dim;
+        const auto index = visible.at(static_cast<std::size_t>(entry.index));
         const auto& state = switches.at(index);
         const bool changed = state.chosen != state.applied;
         Element label = text(entry.label) | flex;
@@ -158,9 +200,9 @@ int tui(Config config, fs::path config_path) {
         for (const auto index : indices) {
             const auto& action = catalog()[index];
             result += "\n" + action.title + (switches[index].chosen ? " → ВКЛ\n" : " → ВЫКЛ (откат)\n");
-            if (switches[index].chosen) result += plan_action(action, run_command);
+            if (switches[index].chosen) result += describe(action);
             else result += describe(action) + "\nВосстановить прежние настройки из " +
-                (Engine{}.state_dir / (action.id + ".state")).string() +
+                (engine_for(action).state_dir / (action.id + ".state")).string() +
                 ". Завершённые сеансы/задачи не восстанавливаются.\n";
         }
         return result;
@@ -178,22 +220,17 @@ int tui(Config config, fs::path config_path) {
     auto apply = Button(&apply_label, [&] { guarded([&] {
         const auto indices = changes();
         if (indices.empty()) { status = "Нет выбранных изменений. Переключите нужные тумблеры."; return; }
-        if (geteuid() != 0) { display("Для применения системных изменений запустите sudo hnight. Тумблеры ещё не применены."); return; }
-        display(selected_plan(indices) + "\nПрименить выбранные изменения? При ошибке выполнение остановится; ранее завершённые изменения сохранятся.",
-            [&, indices] {
-                std::string result;
-                for (const auto index : indices) {
-                    const auto& action = catalog()[index];
-                    try { result += switches[index].chosen ? Engine{}.apply(action) : Engine{}.undo(action); }
-                    catch (const std::exception& error) {
-                        result += "\nОшибка (" + action.title + "): " + error.what() +
-                            "\nПрименение остановлено. Остальные выбранные изменения не выполнялись.\n";
-                        break;
-                    }
-                }
-                refresh();
-                display(result);
-            });
+        for (const auto index : indices) {
+            if (!executor && !catalog()[index].user_scope && geteuid() != 0) {
+                display("Системные опции требуют sudo hnight. Настройки рабочего стола применяются без sudo. Выбор сохранён."); return;
+            }
+        }
+        std::string summary = "Изменений: " + std::to_string(indices.size()) + "\n\n";
+        for (const auto index : indices)
+            summary += std::string(switches[index].chosen ? "ВКЛ  " : "ОТКАТ  ") + catalog()[index].title +
+                "\n" + catalog()[index].ux.description + '\n';
+        display(summary + "\nПосле подтверждения откроется очередь выполнения. При ошибке оставшиеся действия будут пропущены.",
+            [&, indices] { begin_batch(indices); });
     }); }, action_button_style);
     auto reset = Button("Сбросить", [&] {
         for (auto& state : switches) state.chosen = state.applied;
@@ -201,11 +238,12 @@ int tui(Config config, fs::path config_path) {
         status = "Выбор сброшен. Применённые настройки сохранены.";
     }, action_button_style);
     auto details = Button("Подробнее", [&] { guarded([&] {
-        display(plan_action(catalog().at(static_cast<std::size_t>(selected)), run_command));
+        if (!visible.empty()) display(plan_action(catalog().at(index_of_selection()), run_command));
     }); }, action_button_style);
-    auto reload = Button("Обновить", refresh, action_button_style);
+    auto reload = Button("Обновить", [&] { refresh(); filter(); }, action_button_style);
     int action_button_index = 0;
     auto action_buttons = Container::Horizontal({apply, preview, reset, details, reload}, &action_button_index);
+    Component search;
     action_buttons |= CatchEvent([&](Event event) {
         if ((event == Event::TabReverse && action_button_index == 0) ||
             (event == Event::Tab && action_button_index == 4) || event == Event::ArrowUp) {
@@ -215,31 +253,58 @@ int tui(Config config, fs::path config_path) {
         return false;
     });
     action_menu |= CatchEvent([&](Event event) {
+        if (event == Event::Character('/')) { search->TakeFocus(); return true; }
         if (event == Event::Tab) { apply->TakeFocus(); return true; }
         if (event == Event::TabReverse) { tabs_menu->TakeFocus(); return true; }
-        if (event == Event::Character(' ')) { toggle(static_cast<std::size_t>(selected)); return true; }
+        if (event == Event::Character(' ') || event == Event::Return) {
+            if (!visible.empty()) toggle(index_of_selection());
+            return true;
+        }
         if (event.is_mouse() && event.mouse().button == Mouse::Left && event.mouse().motion == Mouse::Pressed &&
             action_list_box.Contain(event.mouse().x, event.mouse().y)) {
-            for (std::size_t i = 0; i < switch_boxes.size(); ++i) {
+            for (std::size_t row = 0; row < visible.size(); ++row) {
+                const auto i = visible[row];
                 if (!switch_boxes[i].Contain(event.mouse().x, event.mouse().y)) continue;
-                selected = static_cast<int>(i);
+                selected = static_cast<int>(row);
                 action_menu->TakeFocus();
                 toggle(i);
                 return true;
             }
         }
         if (event == Event::ArrowLeft || event == Event::ArrowRight) {
-            const auto index = static_cast<std::size_t>(selected);
+            if (visible.empty()) return true;
+            const auto index = index_of_selection();
             const bool desired = event == Event::ArrowRight;
             if (switches[index].chosen != desired) toggle(index);
             return true;
         }
         return false;
     });
-    auto actions = Container::Vertical({action_menu, action_buttons});
+    MenuOption category_option = MenuOption::Horizontal();
+    category_option.on_change = filter;
+    auto category_menu = Menu(&categories, &category, category_option);
+    category_menu |= CatchEvent([&](Event event) {
+        if (event == Event::Tab || event == Event::ArrowDown) { action_menu->TakeFocus(); return true; }
+        return false;
+    });
+    InputOption search_option;
+    search_option.on_change = filter;
+    search = Input(&query, "название или id", search_option);
+    search |= CatchEvent([&](Event event) {
+        if (event == Event::Return || event == Event::ArrowDown) { filter(); action_menu->TakeFocus(); return true; }
+        return false;
+    });
+    CheckboxOption available_option;
+    available_option.on_change = filter;
+    auto available_only = Checkbox("Только доступные", &only_available, available_option);
+    available_only |= CatchEvent([&](Event event) {
+        if (event == Event::Return || event == Event::Character(' ')) { only_available = !only_available; filter(); return true; }
+        return false;
+    });
+    auto actions = Container::Vertical({category_menu, search, available_only, action_menu, action_buttons});
     auto actions_page = Renderer(actions, [&] {
-        const auto& action = catalog().at(static_cast<std::size_t>(selected));
-        const auto& state = switches.at(static_cast<std::size_t>(selected));
+        const auto& action = catalog().at(index_of_selection());
+        const auto& state = switches.at(index_of_selection());
         std::string current;
         std::set<std::string> counted;
         for (const auto& name : action.units) {
@@ -250,18 +315,23 @@ int tui(Config config, fs::path config_path) {
             current += unit.id + ": " + unit.active + (unit.memory ? " / " + format_bytes(unit.memory) : "");
         }
         auto summary = paragraph(state.available ? action.description : state.unavailable_reason);
-        return vbox({
-            text("ВКЛ — применить оптимизацию; ВЫКЛ — вернуть сохранённые настройки.") | dim,
-            text("Пробел / Enter / клик — тумблер. * — не применено. Tab — кнопки.") | dim,
-            separator(),
-            action_menu->Render() | vscroll_indicator | frame | flex | reflect(action_list_box),
-            separator(),
+        auto action_info = visible.empty() ? paragraph("Измените строку поиска или категорию.") : vbox({
             hbox({text(action.id) | color(Color::Cyan), filler(),
                 text(state.applied ? "Применено через hnight" : "Не применено через hnight") | dim}),
             summary | size(HEIGHT, LESS_THAN, 2),
             hbox({impact_badge("Производительность", action.performance), impact_badge("ОЗУ", action.ram),
                 impact_badge("Диск", action.disk), impact_badge("UX", action.ux)}),
-            paragraph(current.empty() ? action.warning : current) | dim | size(HEIGHT, LESS_THAN, 2),
+            paragraph(current.empty() ? action.warning : current) | dim | size(HEIGHT, LESS_THAN, 2)
+        });
+        return vbox({
+            category_menu->Render(),
+            hbox({text("Поиск: "), search->Render() | flex, text("  "), available_only->Render()}),
+            text("ВКЛ — применить оптимизацию; ВЫКЛ — вернуть сохранённые настройки.") | dim,
+            text("Пробел/Enter — тумблер. / — поиск. Tab — кнопки. * — не применено.") | dim,
+            separator(),
+            action_menu->Render() | vscroll_indicator | frame | flex | reflect(action_list_box),
+            separator(),
+            action_info,
             separator(), action_buttons->Render()
         });
     });
@@ -345,7 +415,7 @@ int tui(Config config, fs::path config_path) {
     auto pages = Container::Tab({system_page, actions_page, cleanup_page, service_page}, &tab);
     tabs_menu |= CatchEvent([&](Event event) {
         if (tab != 0 && (event == Event::Tab || event == Event::Return || event == Event::ArrowDown)) {
-            pages->TakeFocus();
+            if (tab == 1) action_menu->TakeFocus(); else pages->TakeFocus();
             return true;
         }
         return false;
@@ -386,14 +456,113 @@ int tui(Config config, fs::path config_path) {
             separator(), modal_buttons->Render()
         }) | size(WIDTH, LESS_THAN, 110) | size(HEIGHT, LESS_THAN, 32) | border;
     });
+    MenuOption progress_option;
+    progress_option.entries_option.transform = [&](const EntryState& entry) {
+        const auto& step = batch_steps.at(static_cast<std::size_t>(entry.index));
+        std::string marker = "○";
+        Color shade = Color::GrayLight;
+        if (step.status == StepStatus::Running) { marker = "▶"; shade = Color::Cyan; }
+        if (step.status == StepStatus::Done) { marker = "✓"; shade = Color::Green; }
+        if (step.status == StepStatus::Failed) { marker = "✗"; shade = Color::Red; }
+        if (step.status == StepStatus::Skipped) { marker = "−"; shade = Color::GrayDark; }
+        auto row = hbox({text(" " + marker + " ") | color(shade), text(entry.label) | flex});
+        if (entry.focused) { row |= inverted; row |= focus; }
+        return row;
+    };
+    auto progress_menu = Menu(&batch_titles, &progress_selected, progress_option);
+    auto stop_button = Button("Остановить после текущего шага", [&] { stop_batch = true; }, action_button_style);
+    auto progress_details = Button("Подробности шага", [&] {
+        if (!batch_steps.empty()) display(batch_steps.at(static_cast<std::size_t>(progress_selected)).detail);
+    }, action_button_style);
+    auto done_button = Button("Готово", [&] { progress_shown = false; action_menu->TakeFocus(); }, action_button_style);
+    auto progress_buttons = Container::Horizontal({
+        Maybe(stop_button, [&] { return batch_running; }),
+        Maybe(progress_details, [&] { return !batch_running; }),
+        Maybe(done_button, [&] { return !batch_running; })
+    });
+    progress_menu |= CatchEvent([&](Event event) {
+        if (event == Event::Tab) { progress_buttons->TakeFocus(); return true; }
+        return false;
+    });
+    auto progress_content = Container::Vertical({progress_menu, progress_buttons});
+    auto progress_view = Renderer(progress_content, [&] {
+        std::size_t complete = 0, failed = 0, skipped = 0;
+        for (const auto& step : batch_steps) {
+            if (step.status == StepStatus::Done) ++complete;
+            if (step.status == StepStatus::Failed) ++failed;
+            if (step.status == StepStatus::Skipped) ++skipped;
+        }
+        const auto finished = complete + failed + skipped;
+        const float fraction = batch_steps.empty() ? 0.0F : static_cast<float>(finished) / static_cast<float>(batch_steps.size());
+        std::string detail;
+        if (!batch_steps.empty()) {
+            detail = batch_steps.at(static_cast<std::size_t>(progress_selected)).detail;
+            if (detail.size() > 280) detail = detail.substr(0, 280) + "…";
+        }
+        return vbox({
+            text(batch_running ? "Применение выбранных настроек" : failed ? "Выполнение завершено с ошибкой" : "Выполнение завершено") | bold,
+            hbox({gauge(fraction) | flex | color(failed ? Color::Red : Color::Cyan),
+                text("  " + std::to_string(finished) + " / " + std::to_string(batch_steps.size()))}),
+            text("Готово: " + std::to_string(complete) + "   Ошибки: " + std::to_string(failed) + "   Пропущено: " + std::to_string(skipped)),
+            separator(), progress_menu->Render() | vscroll_indicator | frame | flex,
+            separator(), paragraph(detail) | size(HEIGHT, LESS_THAN, 4),
+            text(batch_running ? (stop_batch ? "Остановка запрошена; текущий шаг будет завершён." : "Настройки применяются последовательно, интерфейс продолжает работать.") :
+                "Завершённые изменения сохранены. Переключатель ВЫКЛ выполняет откат.") | dim,
+            separator(), progress_buttons->Render()
+        }) | size(WIDTH, LESS_THAN, 105) | size(HEIGHT, LESS_THAN, 28) | border;
+    });
+    root_view |= Modal(progress_view, &progress_shown);
     root_view |= Modal(dialog_view, &modal_shown);
+    begin_batch = [&](const std::vector<std::size_t>& indices) {
+        if (batch_worker.joinable()) batch_worker.join();
+        batch_steps.clear(); batch_titles.clear(); progress_selected = 0;
+        // Undo conflicting profiles first, then apply newly selected profiles.
+        auto ordered = indices;
+        std::stable_sort(ordered.begin(), ordered.end(), [&](auto left, auto right) {
+            return switches[left].chosen < switches[right].chosen;
+        });
+        for (const auto index : ordered) {
+            batch_steps.push_back({catalog()[index].id, switches[index].chosen, StepStatus::Waiting, "Ожидает выполнения."});
+            batch_titles.push_back(std::string(switches[index].chosen ? "ВКЛ  " : "ОТКАТ  ") + catalog()[index].title);
+        }
+        stop_batch = false; batch_running = true; progress_shown = true;
+        progress_menu->TakeFocus();
+        const auto queue = batch_steps;
+        batch_worker = std::jthread([&, queue] {
+            BatchExecutor execute = executor ? executor : BatchExecutor{[](const std::string& id, bool enable) {
+                const auto& action = find_action(id);
+                auto engine = engine_for(action);
+                return enable ? engine.apply(action) : engine.undo(action);
+            }};
+            execute_batch(queue, execute, [&](std::size_t index, const BatchStep& step) {
+                app.Post([&, index, step] {
+                    batch_steps[index] = step;
+                    if (step.status == StepStatus::Running) progress_selected = static_cast<int>(index);
+                });
+            }, [&] { return stop_batch.load(); });
+            app.Post([&] { batch_running = false; refresh(); filter(); done_button->TakeFocus(); });
+        });
+    };
     root_view |= CatchEvent([&](Event event) {
+        if (event == Event::CtrlC) {
+            if (batch_running) { stop_batch = true; return true; }
+            app.Exit(); return true;
+        }
+        if (progress_shown && !modal_shown) {
+            if (event == Event::Escape) {
+                if (!batch_running) { progress_shown = false; action_menu->TakeFocus(); }
+                return true;
+            }
+            if (event == Event::Character('q')) return true;
+        }
         if (event == Event::Escape && modal_shown) { modal_shown = false; pending = {}; return true; }
         if (event == Event::Escape) { tabs_menu->TakeFocus(); return true; }
-        if (event == Event::Character('q') && !modal_shown && tab != 2) { app.Exit(); return true; }
+        if (event == Event::Character('q') && !modal_shown && tab != 2 && !search->Focused()) { app.Exit(); return true; }
         return false;
     });
     app.Loop(root_view);
+    stop_batch = true;
+    if (batch_worker.joinable()) batch_worker.join();
     return 0;
 }
 } // namespace hnight

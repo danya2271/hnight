@@ -1,6 +1,6 @@
 VERSION := 0
-SUBVERSION := 1
-PATCHLEVEL := 1
+SUBVERSION := 2
+PATCHLEVEL := 0
 APP_VERSION := $(VERSION).$(SUBVERSION).$(PATCHLEVEL)
 
 CXX ?= g++
@@ -12,7 +12,7 @@ CXXFLAGS ?= -O2 -g0
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -MMD -MP -pthread
 LDFLAGS += -static -pthread
 FTXUI_LIBS := $(FTXUI_BUILD)/libftxui-component.a $(FTXUI_BUILD)/libftxui-dom.a $(FTXUI_BUILD)/libftxui-screen.a
-CORE := $(BUILD_DIR)/core.o $(BUILD_DIR)/catalog.o $(BUILD_DIR)/cleaner.o $(BUILD_DIR)/actions.o
+CORE := $(BUILD_DIR)/core.o $(BUILD_DIR)/catalog.o $(BUILD_DIR)/catalog_extra.o $(BUILD_DIR)/cleaner.o $(BUILD_DIR)/actions.o $(BUILD_DIR)/tweaks.o $(BUILD_DIR)/batch.o
 OBJECTS := $(CORE) $(BUILD_DIR)/main.o $(BUILD_DIR)/tui.o
 
 .PHONY: all deps test check-static clean version install help
@@ -44,13 +44,16 @@ $(BUILD_DIR)/hnight: $(OBJECTS) $(FTXUI_BUILD)/.built
 $(BUILD_DIR)/core-tests: tests/core_tests.cpp $(CORE)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(CORE) $(LDFLAGS) -o "$@"
 
+$(BUILD_DIR)/tui-driver: tests/tui_driver.cpp $(CORE) $(BUILD_DIR)/tui.o $(FTXUI_BUILD)/.built
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(CORE) $(BUILD_DIR)/tui.o $(LDFLAGS) $(FTXUI_LIBS) -o "$@"
+
 check-static: $(BUILD_DIR)/hnight
 	@./scripts/check-static.sh "$(BUILD_DIR)/hnight"
 
-test: $(BUILD_DIR)/core-tests $(BUILD_DIR)/hnight check-static
+test: $(BUILD_DIR)/core-tests $(BUILD_DIR)/tui-driver $(BUILD_DIR)/hnight check-static
 	"$(BUILD_DIR)/core-tests"
 	python3 tests/cli_tests.py "$(BUILD_DIR)/hnight"
-	python3 tests/tui_smoke.py "$(BUILD_DIR)/hnight"
+	python3 tests/tui_smoke.py "$(BUILD_DIR)/tui-driver"
 	bash -n build.sh install.sh scripts/*.sh
 	@if command -v shellcheck >/dev/null; then shellcheck build.sh install.sh scripts/*.sh; fi
 
