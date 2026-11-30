@@ -1,0 +1,31 @@
+name: build-and-test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  static-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake curl binutils python3 shellcheck
+      - name: Fully static build and tests
+        run: ./build.sh && make test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hnight-linux-x86_64-static
+          path: |
+            build/hnight
+            LICENSE
+            THIRD_PARTY.md
+  arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Build dependencies
+        run: pacman -Syu --noconfirm --needed git cmake curl python shellcheck
+      - uses: actions/checkout@v4
+      - name: Arch build and tests
+        run: ./build.sh && make test

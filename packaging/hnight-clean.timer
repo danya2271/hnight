@@ -1,0 +1,11 @@
+[Unit]
+Description=Optional daily hnight cache maintenance
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15min
+Persistent=true
+Unit=hnight.service
+
+[Install]
+WantedBy=timers.target

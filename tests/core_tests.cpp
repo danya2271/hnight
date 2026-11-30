@@ -1,0 +1,262 @@
+#include "hnight/core.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <fcntl.h>
+#include <fstream>
+#include <iostream>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <sys/file.h>
+#include <unistd.h>
+
+using namespace hnight;
+namespace {
+int assertions = 0;
+void expect(bool condition, const std::string& message) {
+    ++assertions;
+    if (!condition) throw std::runtime_error(message);
+}
+template<class F> void rejects(F operation, const std::string& message) {
+    bool rejected = false;
+    try { operation(); } catch (const std::exception&) { rejected = true; }
+    expect(rejected, message);
+}
+struct Temp {
+    fs::path path;
+    Temp() {
+        std::string pattern = "/tmp/hnight-tests.XXXXXX";
+        const auto* created = mkdtemp(pattern.data());
+        if (!created) throw std::runtime_error("mkdtemp failed");
+        path = created;
+    }
+    ~Temp() { std::error_code ignored; fs::remove_all(path, ignored); }
+};
+void put(const fs::path& path, const std::string& value, bool old = false) {
+    fs::create_directories(path.parent_path());
+    std::ofstream(path) << value;
+    if (old) fs::last_write_time(path, fs::file_time_type::clock::now() - std::chrono::hours(24 * 10));
+}
+
+struct FakeSystem {
+    std::map<std::string, Unit> units;
+    std::map<std::string, std::string> settings{{"net.ipv4.tcp_mtu_probing", "0"}};
+    std::vector<Command> calls;
+    std::string fail_once;
+    bool fail_rollback = false;
+    Result operator()(const Command& command) {
+        calls.push_back(command);
+        const auto text = command_text(command);
+        if (!fail_once.empty() && text.find(fail_once) != std::string::npos) {
+            fail_once.clear();
+            return {1, "injected failure"};
+        }
+        if (fail_rollback && command[0] == "systemctl" && command[1] == "unmask") return {1, "rollback failure"};
+        if (command[0] == "sysctl") {
+            if (command[1] == "-n") {
+                if (command[2] == "net.ipv4.tcp_available_congestion_control") return {0, "reno cubic bbr\n"};
+                if (!settings.contains(command[2])) return {1, "missing key"};
+                return {0, settings.at(command[2]) + "\n"};
+            }
+            if (command[1] == "-w") {
+                const auto equal = command[2].find('=');
+                settings[command[2].substr(0, equal)] = command[2].substr(equal + 1);
+                return {};
+            }
+        }
+        if (command[0] != "systemctl") throw std::runtime_error("Unexpected command: " + text);
+        if (command[1] == "show") {
+            std::ostringstream output;
+            for (std::size_t i = 2; i < command.size(); ++i) {
+                const auto& name = command[i];
+                if (name.starts_with('-')) continue;
+                if (!units.contains(name)) {
+                    output << "Id=" << name << "\nNames=" << name << "\nLoadState=not-found\nActiveState=inactive\n\n";
+                    continue;
+                }
+                const auto& unit = units.at(name);
+                output << "Id=" << unit.id << "\nNames=" << name << ' ' << unit.id << "\nLoadState=" << unit.load
+                       << "\nActiveState=" << unit.active << "\nUnitFileState=" << unit.enabled
+                       << "\nFragmentPath=" << unit.fragment << "\nMemoryCurrent=" << unit.memory << "\n\n";
+            }
+            return {0, output.str()};
+        }
+        const bool now = std::find(command.begin(), command.end(), "--now") != command.end();
+        const bool runtime = std::find(command.begin(), command.end(), "--runtime") != command.end();
+        for (std::size_t i = 2; i < command.size(); ++i) {
+            const auto& name = command[i];
+            if (name.starts_with('-')) continue;
+            auto& unit = units.at(name);
+            if (command[1] == "disable") { unit.enabled = "disabled"; if (now) unit.active = "inactive"; }
+            else if (command[1] == "enable") { unit.enabled = runtime ? "enabled-runtime" : "enabled"; if (now) unit.active = "active"; }
+            else if (command[1] == "mask") unit.enabled = runtime ? "masked-runtime" : "masked";
+            else if (command[1] == "unmask") { if (unit.enabled.starts_with("masked")) unit.enabled = "disabled"; }
+            else if (command[1] == "stop") unit.active = "inactive";
+            else if (command[1] == "start") unit.active = "active";
+            else throw std::runtime_error("Unexpected operation: " + text);
+        }
+        return {};
+    }
+};
+Unit unit(const std::string& name, const std::string& enabled, const std::string& active, bool local = false) {
+    return {name, "loaded", active, enabled,
+        std::string(local ? "/etc/systemd/system/" : "/usr/lib/systemd/system/") + name, 1024};
+}
+
+void configuration() {
+    const auto defaults = parse_config("");
+    expect(defaults.days == 7 && defaults.keep_versions == 3 && defaults.pacman, "Safe defaults");
+    const auto parsed = parse_config("# comment\ndays = 14\nkeep_versions=2\njournal=true # opt-in\n");
+    expect(parsed.days == 14 && parsed.keep_versions == 2 && parsed.journal, "Config values and comments");
+    expect(parse_config(serialize_config(parsed)).days == 14, "Config round trip");
+    for (const std::string value : {"days=0", "days=-1", "days=3651", "days=7x", "days=", "days=99999999999999999",
+                                  "keep_versions=0", "journal=yes", "unknown=true", "days=7\ndays=8", "days 7"})
+        rejects([&] { (void)parse_config(value); }, "Reject invalid config: " + value);
+    Temp temp;
+    save_config(temp.path / "nested/config", parsed);
+    expect(load_config(temp.path / "nested/config", true).journal, "Atomic save and load");
+    rejects([&] { (void)load_config(temp.path / "missing", true); }, "Explicit missing config");
+    expect(load_config(temp.path / "missing", false).days == 7, "Optional config default");
+}
+
+void cleanup() {
+    Temp temp;
+    const auto cache = temp.path / "cache";
+    put(cache / "old", "old contents", true);
+    put(cache / "nested/old", "nested", true);
+    put(cache / "fresh", "fresh contents");
+    put(cache / "download.part", "partial", true);
+    put(cache / "job.lock", "lock", true);
+    put(temp.path / "outside/keep", "outside", true);
+    fs::create_symlink(temp.path / "outside/keep", cache / "file-link");
+    fs::create_directory_symlink(temp.path / "outside", cache / "directory-link");
+    put(cache / "hard", "hardlink", true);
+    fs::create_hard_link(cache / "hard", temp.path / "outside/hard");
+    put(cache / "locked", "in use", true);
+    const int held = open((cache / "locked").c_str(), O_RDONLY);
+    expect(held >= 0 && flock(held, LOCK_EX | LOCK_NB) == 0, "Acquire simulated application lock");
+    const auto preview = clean_tree(cache, 7, false);
+    expect(preview.errors.empty() && preview.files == 2 && preview.bytes == 18, "Age-based preview selects only old unlinked files");
+    expect(fs::exists(cache / "old"), "Preview does not delete");
+    const auto result = clean_tree(cache, 7, true);
+    expect(result.errors.empty() && result.files == 2, "Apply removes selected files");
+    expect(!fs::exists(cache / "old") && !fs::exists(cache / "nested/old"), "Old files removed");
+    for (const auto& name : {"fresh", "download.part", "job.lock", "hard", "locked"})
+        expect(fs::exists(cache / name), "Preserve fresh/locked/hardlinked/partial: " + std::string(name));
+    expect(fs::exists(temp.path / "outside/keep") && fs::is_symlink(cache / "directory-link"), "No symlink traversal");
+    expect(fs::exists(cache / "nested"), "Directories retained");
+    expect(!clean_tree(cache / "directory-link", 7, true).errors.empty(), "Reject symlink cache root");
+    fs::create_directory_symlink(cache, temp.path / "ancestor");
+    expect(!clean_tree(temp.path / "ancestor/nested", 7, true).errors.empty(), "Reject symlink ancestor");
+    close(held);
+    rejects([&] { (void)clean_tree("/", 7, true); }, "Reject root directory");
+    rejects([&] { (void)clean_tree(cache / "../cache", 7, true); }, "Reject parent traversal");
+    rejects([&] { (void)clean_tree(cache, 0, true); }, "Reject zero age");
+}
+
+Engine engine(Temp& temp, FakeSystem& fake) {
+    return {temp.path / "state", temp.path / "sysctl", [&](const Command& command) { return fake(command); }, false};
+}
+
+void sysctl_rollback() {
+    Temp temp;
+    FakeSystem fake;
+    auto instance = engine(temp, fake);
+    const auto action = find_action("tcp-mtu-probing");
+    instance.apply(action);
+    expect(fake.settings.at("net.ipv4.tcp_mtu_probing") == "1", "Apply desired sysctl");
+    expect(fs::exists(instance.state_dir / "tcp-mtu-probing.state"), "Durable rollback data");
+    rejects([&] { instance.apply(action); }, "Repeated apply cannot overwrite original snapshot");
+    const auto conf = instance.sysctl_dir / "99-zz-hnight-tcp-mtu-probing.conf";
+    const auto original_file = read_text(conf);
+    put(conf, "external change");
+    rejects([&] { instance.undo(action); }, "Undo refuses externally modified persistent config");
+    expect(fake.settings.at("net.ipv4.tcp_mtu_probing") == "1", "Conflict leaves live settings intact");
+    put(conf, original_file);
+    instance.undo(action);
+    expect(fake.settings.at("net.ipv4.tcp_mtu_probing") == "0", "Restore original sysctl");
+    expect(!fs::exists(conf) && !fs::exists(instance.state_dir / "tcp-mtu-probing.state"), "Undo removes own files");
+
+    instance.apply(action);
+    const auto state = instance.state_dir / "tcp-mtu-probing.state";
+    const auto valid_state = read_text(state);
+    put(state, valid_state.substr(0, valid_state.size() - 4));
+    rejects([&] { instance.undo(action); }, "Truncated snapshots must not cause partial restoration");
+    expect(fake.settings.at("net.ipv4.tcp_mtu_probing") == "1", "Truncated snapshot leaves live settings intact");
+    put(state, valid_state);
+    instance.undo(action);
+
+    fake.fail_once = "'net.ipv4.tcp_mtu_probing=1'";
+    rejects([&] { instance.apply(action); }, "Injected sysctl failure is reported");
+    expect(fake.settings.at("net.ipv4.tcp_mtu_probing") == "0", "Failed apply rolls back runtime value");
+    expect(!fs::exists(conf) && !fs::exists(instance.state_dir / "tcp-mtu-probing.state"), "Successful automatic rollback removes files");
+    put(conf, "foreign");
+    rejects([&] { instance.apply(action); }, "Foreign persistent config is never overwritten");
+    expect(read_text(conf) == "foreign", "Foreign config preserved");
+}
+
+void service_rollback() {
+    Temp temp;
+    FakeSystem fake;
+    fake.units["cups.service"] = unit("cups.service", "enabled", "active");
+    fake.units["cups.socket"] = unit("cups.socket", "enabled", "active");
+    auto instance = engine(temp, fake);
+    const auto action = find_action("disable-cups");
+    instance.apply(action);
+    for (const auto& [name, value] : fake.units)
+        expect(value.enabled == "masked" && value.active == "inactive", "Service and socket disabled: " + name);
+    instance.undo(action);
+    for (const auto& [name, value] : fake.units)
+        expect(value.enabled == "enabled" && value.active == "active", "Service and socket restored: " + name);
+
+    fake.fail_once = "'mask' 'cups.socket'";
+    rejects([&] { instance.apply(action); }, "Partial service failure reported");
+    for (const auto& [name, value] : fake.units)
+        expect(value.enabled == "enabled" && value.active == "active", "Partial failure rolls back: " + name);
+    expect(!fs::exists(instance.state_dir / "disable-cups.state"), "Successful service rollback removes snapshot");
+
+    fake.fail_once = "'mask' 'cups.socket'";
+    fake.fail_rollback = true;
+    rejects([&] { instance.apply(action); }, "Rollback failure reported");
+    expect(fs::exists(instance.state_dir / "disable-cups.state"), "Failed rollback preserves snapshot for manual retry");
+    fake.fail_rollback = false;
+    instance.undo(action);
+
+    fake.units["extreme-nic-tune.service"] = unit("extreme-nic-tune.service", "enabled", "inactive", true);
+    instance.apply(find_action("disable-nic-tuning"));
+    expect(fake.units.at("extreme-nic-tune.service").enabled == "disabled", "Local unit disabled without impossible mask");
+    instance.undo(find_action("disable-nic-tuning"));
+    expect(fake.units.at("extreme-nic-tune.service").enabled == "enabled", "Local unit enablement restored");
+}
+
+void catalog_and_runner() {
+    std::set<std::string> ids;
+    for (const auto& action : catalog()) {
+        expect(ids.insert(action.id).second, "Unique action ID");
+        expect(!action.source.empty() && !action.warning.empty(), "Action source and consequences");
+        for (const auto& effect : {action.performance, action.ram, action.disk, action.ux})
+            expect((effect.level == "low" || effect.level == "medium" || effect.level == "high") &&
+                !effect.description.empty(), "Four explained impact levels");
+    }
+    expect(run_command({"hnight-command-does-not-exist"}).code == 127, "Missing external dependency has explicit error");
+    const auto result = run_command({"printf", "%s", "$(echo unsafe);literal"});
+    expect(result.code == 0 && result.output == "$(echo unsafe);literal", "Arguments bypass the shell");
+    expect(run_command({"false"}).code == 1, "Child exit status propagated");
+}
+} // namespace
+
+int main() {
+    try {
+        configuration();
+        cleanup();
+        sysctl_rollback();
+        service_rollback();
+        catalog_and_runner();
+        std::cout << "PASS: " << assertions << " assertions (configuration, safe cleanup, transactional rollback, process execution)\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL after " << assertions << " assertions: " << error.what() << '\n';
+        return 1;
+    }
+}

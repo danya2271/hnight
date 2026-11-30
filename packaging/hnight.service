@@ -1,0 +1,31 @@
+[Unit]
+Description=hnight age-based system cache maintenance
+Documentation=https://github.com/danya2271/hnight
+After=local-fs.target
+ConditionPathExists=/etc/hnight/hnight.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hnight clean --system --apply --config /etc/hnight/hnight.conf
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=15min
+UMask=0077
+RuntimeDirectory=hnight
+RuntimeDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=-/var/cache/pacman/pkg -/var/lib/systemd/coredump -/var/log/journal -/run/log/journal
+
+[Install]
+WantedBy=multi-user.target

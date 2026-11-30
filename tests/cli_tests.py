@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""CLI contract tests. No host service, sysctl or cache mutations."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+binary = str(Path(sys.argv[1]).resolve())
+count = 0
+
+
+def check(args, success, contains=None):
+    global count
+    result = subprocess.run([binary, *args], text=True, capture_output=True, timeout=15)
+    assert (result.returncode == 0) == success, (args, result.returncode, result.stdout, result.stderr)
+    if contains:
+        assert contains in result.stdout + result.stderr, (args, result.stdout, result.stderr)
+    count += 1
+    return result
+
+
+version = subprocess.check_output(["make", "--no-print-directory", "-s", "version"], text=True).strip()
+check(["--version"], True, "hnight " + version)
+check(["--help"], True, "--apply")
+actions = check(["list"], True, "disable-cups")
+assert "Производительность | ОЗУ | Диск | UX" in actions.stdout
+check(["tui"], False, "TUI")
+check(["--unknown"], False)
+check(["apply"], False)
+check(["plan", "unknown"], False)
+check(["list", "--days", "10"], False)
+check(["clean", "--days", "0"], False)
+check(["clean", "--days", "7x"], False)
+check(["clean", "--keep", "0"], False)
+check(["clean", "--apply", "--dry-run"], False)
+check(["clean", "--user", "--system"], False)
+check(["undo", "disable-cups"], True, "План отката")
+check(["service", "enable"], True, "Предварительный")
+check(["service", "unknown"], False)
+check(["list", "--apply"], False)
+check(["plan", "manual-hardware"], True, "Справочная")
+with tempfile.TemporaryDirectory(prefix="hnight-cli-") as temporary:
+    directory = Path(temporary)
+    missing = directory / "missing"
+    check(["clean", "--config", str(missing)], False, "Конфиг не найден")
+    check(["service", "enable", "--config", str(missing)], False, "--config")
+    config = directory / "config"
+    config.write_text("days=8\npacman=false\njournal=false\ncoredumps=false\n", encoding="utf-8")
+    check(["clean", "--system", "--config", str(config)], True, "ПЛАН (без изменений)")
+    config.write_text("days=0\n", encoding="utf-8")
+    check(["clean", "--config", str(config)], False)
+
+    # Exercise installation and config preservation without writing to /usr or /etc.
+    stage = directory / "stage"
+    (stage / "etc/hnight").mkdir(parents=True)
+    (stage / "etc/hnight/hnight.conf").write_text("# existing config\ndays=21\n", encoding="utf-8")
+    environment = dict(os.environ, DESTDIR=str(stage))
+    result = subprocess.run(["./install.sh"], env=environment, text=True, capture_output=True, timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr
+    installed = stage / "usr/bin/hnight"
+    assert installed.is_file() and os.access(installed, os.X_OK)
+    assert (stage / "etc/hnight/hnight.conf").read_text() == "# existing config\ndays=21\n"
+    assert (stage / "usr/lib/systemd/system/hnight.service").is_file()
+    assert (stage / "usr/lib/systemd/system/hnight-clean.timer").is_file()
+    assert (stage / "usr/share/hnight/hnight.conf.example").is_file()
+    assert (stage / "usr/share/licenses/hnight/THIRD_PARTY.md").is_file()
+    subprocess.run([str(installed), "--version"], check=True, capture_output=True, timeout=10)
+    count += 1
+
+    if shutil.which("systemd-analyze"):
+        # Validate against the built executable without installing it on the host.
+        units = directory / "units"
+        units.mkdir()
+        unit = Path("packaging/hnight.service").read_text()
+        (units / "hnight.service").write_text(unit.replace("/usr/bin/hnight ", binary + " "))
+        shutil.copy("packaging/hnight-clean.timer", units)
+        result = subprocess.run(
+            ["systemd-analyze", "verify", str(units / "hnight.service"), str(units / "hnight-clean.timer")],
+            text=True, capture_output=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        count += 1
+
+print(f"PASS: {count} CLI and staged installation checks")
