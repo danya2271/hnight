@@ -4,18 +4,26 @@
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/component_options.hpp>
 #include <ftxui/component/event.hpp>
+#include <ftxui/component/mouse.hpp>
 #include <ftxui/dom/elements.hpp>
 #include <functional>
+#include <set>
 #include <sstream>
 #include <unistd.h>
 
 namespace hnight {
 namespace {
-ftxui::Element impact(const std::string& label, const Impact& value) {
+struct OptimizationSwitch {
+    bool applied = false;
+    bool chosen = false;
+    bool available = false;
+    std::string unavailable_reason;
+};
+
+ftxui::Element impact_badge(const std::string& label, const Impact& value) {
     using namespace ftxui;
     const auto shade = value.level == "high" ? Color::Red : value.level == "medium" ? Color::Yellow : Color::Green;
-    return vbox({hbox({text(label + ": ") | bold, text(value.level) | color(shade)}),
-                 paragraph(value.description)});
+    return hbox({text(label + ": "), text(value.level) | color(shade), text("  ")});
 }
 } // namespace
 
@@ -28,6 +36,10 @@ int tui(Config config, fs::path config_path) {
     std::vector<std::string> tabs{"Система", "Оптимизации", "Очистка", "systemd"};
     std::vector<std::string> entries;
     for (const auto& action : catalog()) entries.push_back(action.title);
+    std::vector<OptimizationSwitch> switches(catalog().size());
+    std::vector<Box> switch_boxes(catalog().size());
+    Box action_list_box;
+    std::string apply_label = "Применить (0)";
     std::string status = "Просмотр доступен без root. Изменения — после подтверждения.";
     std::string age = std::to_string(config.days), keep = std::to_string(config.keep_versions);
     bool system_scope = geteuid() == 0;
@@ -36,11 +48,51 @@ int tui(Config config, fs::path config_path) {
     std::function<void()> pending;
     std::map<std::string, Unit> units;
 
+    auto changes = [&] {
+        std::vector<std::size_t> result;
+        for (std::size_t i = 0; i < switches.size(); ++i)
+            if (switches[i].available && switches[i].chosen != switches[i].applied) result.push_back(i);
+        return result;
+    };
+    auto update_count = [&] {
+        apply_label = "Применить (" + std::to_string(changes().size()) + ")";
+    };
     auto refresh = [&] {
         std::vector<std::string> names;
         for (const auto& action : catalog()) names.insert(names.end(), action.units.begin(), action.units.end());
-        try { units = inspect_units(names, run_command); status = "Состояния служб обновлены."; }
-        catch (const std::exception& error) { status = error.what(); }
+        std::string inspection_error;
+        try { units = inspect_units(names, run_command); }
+        catch (const std::exception& error) { units.clear(); inspection_error = error.what(); }
+        for (std::size_t i = 0; i < switches.size(); ++i) {
+            auto& state = switches[i];
+            const auto& action = catalog()[i];
+            const bool edited = state.chosen != state.applied;
+            std::error_code error;
+            const auto snapshot = fs::symlink_status(Engine{}.state_dir / (action.id + ".state"), error);
+            state.applied = fs::is_regular_file(snapshot);
+            state.available = action.kind != Kind::Manual;
+            state.unavailable_reason.clear();
+            if (action.kind == Kind::Manual) state.unavailable_reason = "Справочная опция: автоматическое изменение недоступно.";
+            else if (error && error != std::errc::no_such_file_or_directory)
+                state.unavailable_reason = "Не удалось проверить сохранённое состояние. Запустите sudo hnight.";
+            else if (fs::is_symlink(snapshot))
+                state.unavailable_reason = "Файл состояния заменён ссылкой; проверьте его вручную.";
+            else if (!state.applied && !action.units.empty()) {
+                if (!inspection_error.empty()) state.unavailable_reason = "Не удалось прочитать состояние systemd.";
+                else {
+                    bool installed = false;
+                    for (const auto& name : action.units) {
+                        const auto found = units.find(name);
+                        if (found != units.end() && found->second.load != "not-found") installed = true;
+                    }
+                    if (!installed) state.unavailable_reason = "Соответствующие службы не установлены.";
+                }
+            }
+            if (!state.unavailable_reason.empty()) state.available = false;
+            if (!edited || !state.available) state.chosen = state.applied;
+        }
+        update_count();
+        status = inspection_error.empty() ? "Состояния обновлены. Переключения выполнятся после «Применить»." : inspection_error;
     };
     refresh();
     auto display = [&](const std::string& text, std::function<void()> continuation = {}) {
@@ -73,27 +125,112 @@ int tui(Config config, fs::path config_path) {
     };
 
     auto tabs_menu = Menu(&tabs, &tab, MenuOption::HorizontalAnimated());
-    auto action_menu = Menu(&entries, &selected);
-    auto preview = Button("План", [&] { guarded([&] { display(plan_action(catalog().at(static_cast<std::size_t>(selected)), run_command)); }); });
-    auto apply = Button("Применить", [&] { guarded([&] {
-        const auto& action = catalog().at(static_cast<std::size_t>(selected));
-        if (action.kind == Kind::Manual) { display(describe(action)); return; }
-        const auto id = action.id;
-        display(plan_action(action, run_command) + "\nПодтверждение изменит систему. Прочитайте последствия UX.",
-            [&, id] { guarded([&] { display(Engine{}.apply(find_action(id))); refresh(); }); });
-    }); });
-    auto undo = Button("Откатить", [&] {
-        const auto id = catalog().at(static_cast<std::size_t>(selected)).id;
-        display("Восстановить исходные настройки/состояния служб из /var/lib/hnight/" + id +
-            ".state?\nЗавершённые сеансы, задачи и удалённые кеши не восстанавливаются.",
-            [&, id] { guarded([&] { display(Engine{}.undo(find_action(id))); refresh(); }); });
+    auto toggle = [&](std::size_t index) {
+        auto& state = switches.at(index);
+        if (!state.available) { status = state.unavailable_reason; return; }
+        state.chosen = !state.chosen;
+        update_count();
+        status = "Не применено: " + std::to_string(changes().size()) + ". Выберите остальные опции и нажмите «Применить».";
+    };
+    MenuOption action_option;
+    action_option.on_enter = [&] { toggle(static_cast<std::size_t>(selected)); };
+    action_option.entries_option.transform = [&](const EntryState& entry) {
+        const auto index = static_cast<std::size_t>(entry.index);
+        const auto& state = switches.at(index);
+        const bool changed = state.chosen != state.applied;
+        Element label = text(entry.label) | flex;
+        if (entry.active) label |= bold;
+        if (!state.available) label |= dim;
+        std::string switch_label = state.chosen ? "[ ВКЛ  ]" : "[ ВЫКЛ ]";
+        Color shade = state.chosen ? Color::Green : Color::GrayLight;
+        if (!state.available) { switch_label = catalog()[index].kind == Kind::Manual ? "[ СПРАВКА ]" : "[ НЕДОСТ. ]"; shade = Color::GrayDark; }
+        auto control = text(switch_label) | color(shade) | reflect(switch_boxes[index]);
+        if (entry.focused) control |= inverted;
+        auto row = hbox({text(entry.active ? " › " : "   ") | color(Color::Cyan), label,
+            text(changed ? " * " : "   ") | color(Color::Yellow), control, text(" ")});
+        if (entry.focused) row |= focus;
+        return row;
+    };
+    auto action_menu = Menu(&entries, &selected, action_option);
+    auto selected_plan = [&](const std::vector<std::size_t>& indices) {
+        std::string result = "Выбрано изменений: " + std::to_string(indices.size()) + "\n";
+        for (const auto index : indices) {
+            const auto& action = catalog()[index];
+            result += "\n" + action.title + (switches[index].chosen ? " → ВКЛ\n" : " → ВЫКЛ (откат)\n");
+            if (switches[index].chosen) result += plan_action(action, run_command);
+            else result += describe(action) + "\nВосстановить прежние настройки из " +
+                (Engine{}.state_dir / (action.id + ".state")).string() +
+                ". Завершённые сеансы/задачи не восстанавливаются.\n";
+        }
+        return result;
+    };
+    auto action_button_style = ButtonOption::Ascii();
+    action_button_style.transform = [](const EntryState& entry) {
+        auto button = text(" [" + entry.label + "] ");
+        if (entry.focused) button |= inverted;
+        return button;
+    };
+    auto preview = Button("План", [&] { guarded([&] {
+        const auto indices = changes();
+        display(indices.empty() ? "Нет выбранных изменений. Переключите нужные тумблеры." : selected_plan(indices));
+    }); }, action_button_style);
+    auto apply = Button(&apply_label, [&] { guarded([&] {
+        const auto indices = changes();
+        if (indices.empty()) { status = "Нет выбранных изменений. Переключите нужные тумблеры."; return; }
+        if (geteuid() != 0) { display("Для применения системных изменений запустите sudo hnight. Тумблеры ещё не применены."); return; }
+        display(selected_plan(indices) + "\nПрименить выбранные изменения? При ошибке выполнение остановится; ранее завершённые изменения сохранятся.",
+            [&, indices] {
+                std::string result;
+                for (const auto index : indices) {
+                    const auto& action = catalog()[index];
+                    try { result += switches[index].chosen ? Engine{}.apply(action) : Engine{}.undo(action); }
+                    catch (const std::exception& error) {
+                        result += "\nОшибка (" + action.title + "): " + error.what() +
+                            "\nПрименение остановлено. Остальные выбранные изменения не выполнялись.\n";
+                        break;
+                    }
+                }
+                refresh();
+                display(result);
+            });
+    }); }, action_button_style);
+    auto reset = Button("Сбросить", [&] {
+        for (auto& state : switches) state.chosen = state.applied;
+        update_count();
+        status = "Выбор сброшен. Применённые настройки сохранены.";
+    }, action_button_style);
+    auto details = Button("Подробнее", [&] { guarded([&] {
+        display(plan_action(catalog().at(static_cast<std::size_t>(selected)), run_command));
+    }); }, action_button_style);
+    auto reload = Button("Обновить", refresh, action_button_style);
+    int action_button_index = 0;
+    auto action_buttons = Container::Horizontal({apply, preview, reset, details, reload}, &action_button_index);
+    action_buttons |= CatchEvent([&](Event event) {
+        if ((event == Event::TabReverse && action_button_index == 0) ||
+            (event == Event::Tab && action_button_index == 4) || event == Event::ArrowUp) {
+            action_menu->TakeFocus();
+            return true;
+        }
+        return false;
     });
-    auto reload = Button("Обновить", refresh);
-    auto action_buttons = Container::Horizontal({preview, apply, undo, reload});
     action_menu |= CatchEvent([&](Event event) {
-        if (event == Event::Tab) { action_buttons->TakeFocus(); return true; }
-        if (event == Event::Return) {
-            guarded([&] { display(plan_action(catalog().at(static_cast<std::size_t>(selected)), run_command)); });
+        if (event == Event::Tab) { apply->TakeFocus(); return true; }
+        if (event == Event::TabReverse) { tabs_menu->TakeFocus(); return true; }
+        if (event == Event::Character(' ')) { toggle(static_cast<std::size_t>(selected)); return true; }
+        if (event.is_mouse() && event.mouse().button == Mouse::Left && event.mouse().motion == Mouse::Pressed &&
+            action_list_box.Contain(event.mouse().x, event.mouse().y)) {
+            for (std::size_t i = 0; i < switch_boxes.size(); ++i) {
+                if (!switch_boxes[i].Contain(event.mouse().x, event.mouse().y)) continue;
+                selected = static_cast<int>(i);
+                action_menu->TakeFocus();
+                toggle(i);
+                return true;
+            }
+        }
+        if (event == Event::ArrowLeft || event == Event::ArrowRight) {
+            const auto index = static_cast<std::size_t>(selected);
+            const bool desired = event == Event::ArrowRight;
+            if (switches[index].chosen != desired) toggle(index);
             return true;
         }
         return false;
@@ -101,26 +238,29 @@ int tui(Config config, fs::path config_path) {
     auto actions = Container::Vertical({action_menu, action_buttons});
     auto actions_page = Renderer(actions, [&] {
         const auto& action = catalog().at(static_cast<std::size_t>(selected));
-        Elements state;
+        const auto& state = switches.at(static_cast<std::size_t>(selected));
+        std::string current;
+        std::set<std::string> counted;
         for (const auto& name : action.units) {
             const auto found = units.find(name);
-            if (found == units.end() || found->second.load == "not-found") continue;
+            if (found == units.end() || found->second.load == "not-found" || !counted.insert(found->second.id).second) continue;
             const auto& unit = found->second;
-            state.push_back(text(unit.id + ": " + unit.active + " / " + unit.enabled +
-                (unit.memory ? " / " + format_bytes(unit.memory) : "")));
+            if (!current.empty()) current += "; ";
+            current += unit.id + ": " + unit.active + (unit.memory ? " / " + format_bytes(unit.memory) : "");
         }
-        if (state.empty()) state.push_back(text(action.units.empty() ? "Настройки: откройте «План»" : "Units не найдены"));
-        auto details = vbox({
-            text(action.id) | bold | color(Color::Cyan),
-            paragraph(action.description), separator(),
-            impact("Производительность", action.performance), impact("ОЗУ", action.ram),
-            impact("Диск", action.disk), impact("UX", action.ux),
-            paragraph(action.warning) | color(Color::Yellow),
-            paragraph("Источник: " + action.source) | dim, separator(), vbox(std::move(state))
-        });
+        auto summary = paragraph(state.available ? action.description : state.unavailable_reason);
         return vbox({
-            hbox({action_menu->Render() | vscroll_indicator | frame | size(WIDTH, EQUAL, 37),
-                  separator(), details | flex | yframe}) | flex,
+            text("ВКЛ — применить оптимизацию; ВЫКЛ — вернуть сохранённые настройки.") | dim,
+            text("Пробел / Enter / клик — тумблер. * — не применено. Tab — кнопки.") | dim,
+            separator(),
+            action_menu->Render() | vscroll_indicator | frame | flex | reflect(action_list_box),
+            separator(),
+            hbox({text(action.id) | color(Color::Cyan), filler(),
+                text(state.applied ? "Применено через hnight" : "Не применено через hnight") | dim}),
+            summary | size(HEIGHT, LESS_THAN, 2),
+            hbox({impact_badge("Производительность", action.performance), impact_badge("ОЗУ", action.ram),
+                impact_badge("Диск", action.disk), impact_badge("UX", action.ux)}),
+            paragraph(current.empty() ? action.warning : current) | dim | size(HEIGHT, LESS_THAN, 2),
             separator(), action_buttons->Render()
         });
     });
@@ -214,7 +354,7 @@ int tui(Config config, fs::path config_path) {
         return vbox({
             hbox({text(" hnight " HNIGHT_VERSION) | bold | color(Color::Cyan),
                   filler(), text(geteuid() == 0 ? "root: изменения доступны " : "пользователь: системные изменения требуют sudo ") | dim}),
-            tabs_menu->Render(), separator(), pages->Render() | flex,
+            tabs_menu->Render(), pages->Render() | flex,
             separator(), paragraph(status) | dim
         }) | border;
     });
