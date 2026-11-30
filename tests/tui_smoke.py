@@ -9,11 +9,15 @@ import re
 import select
 import signal
 import struct
+import subprocess
 import sys
 import termios
 import time
 
 binary = str(Path(sys.argv[1]).resolve())
+catalog_rows = subprocess.check_output([str(Path(binary).with_name("hnight")), "list"], text=True).splitlines()[1:]
+catalog_size = len(catalog_rows)
+hyprland_size = sum(row.split(" | ")[1] == "Hyprland" for row in catalog_rows)
 sysctl_paths = [Path("/proc/sys/net/ipv4") / key for key in ("tcp_fastopen", "tcp_mtu_probing")]
 original_sysctls = {path: path.read_text() for path in sysctl_paths}
 pending_output = bytearray()
@@ -76,12 +80,12 @@ try:
     read_until(fd, "Категории оптимизаций")
     os.write(fd, b"\x1b[F\r")
     desktop = read_until(fd, "hypr-no-animations")
-    assert "Hyprland (5)" in desktop.decode(), "Hyprland is a separate category with its count"
+    assert f"Hyprland ({hyprland_size})" in desktop.decode(), "Hyprland is a separate category with its count"
     assert "GNOME: отключение анимаций" not in desktop.decode(), "Category excludes unrelated desktop options"
     os.write(fd, b"c\r")
     read_until(fd, "Категории оптимизаций")
     os.write(fd, b"\x1b[H\r")
-    read_until(fd, "[Все (74)]", absent="Категории оптимизаций")
+    read_until(fd, f"[Все ({catalog_size})]", absent="Категории оптимизаций")
     # Filter by ID, then stage two network options without touching the host.
     os.write(fd, b"/tcp-\r")
     read_until(fd, "tcp-bbr")

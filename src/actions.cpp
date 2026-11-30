@@ -142,6 +142,17 @@ std::string sysctl_file(const Action& action) {
     return result;
 }
 
+Action effective_sysctl(const Action& action, const Snapshot& snapshot) {
+    auto result = action;
+    if (action.minimum_settings) {
+        for (auto& [key, value] : result.settings) {
+            const auto& previous = snapshot.settings.at(key);
+            if (std::stoull(previous) > std::stoull(value)) value = previous;
+        }
+    }
+    return result;
+}
+
 void restore_settings(const Snapshot& snapshot, const Runner& runner) {
     for (const auto& [key, value] : snapshot.settings) {
         if (key == "vm.dirty_bytes" && value == "0" && snapshot.settings.contains("vm.dirty_ratio")) continue;
@@ -222,7 +233,10 @@ std::string availability(const Action& action, const Runner& runner) {
     std::string output;
     for (const auto& [key, value] : action.settings) {
         const auto result = runner({"sysctl", "-n", key});
-        output += key + ": " + (result.code == 0 ? trim(result.output) : "недоступно") + " -> " + value + '\n';
+        const auto current = result.code == 0 ? trim(result.output) : "недоступно";
+        auto desired = value;
+        if (action.minimum_settings && result.code == 0 && std::stoull(current) > std::stoull(value)) desired = current;
+        output += key + ": " + current + " -> " + desired + '\n';
     }
     return output;
 }
@@ -293,6 +307,7 @@ std::string Engine::apply(const Action& action) {
         if (action.id == "vm-map-count" && std::stoull(snapshot.settings.at("vm.max_map_count")) > 1048576)
             throw std::runtime_error("Текущий max_map_count уже выше целевого; снижение лимита не требуется.");
     }
+    const auto effective = effective_sysctl(action, snapshot);
     write_new(state, encode(action, snapshot)); // Persist rollback data before the first mutation.
     bool created_config = false;
     try {
@@ -305,9 +320,9 @@ std::string Engine::apply(const Action& action) {
         }
         if (!action.settings.empty()) {
             fs::create_directories(sysctl_dir);
-            write_new(persistent, sysctl_file(action));
+            write_new(persistent, sysctl_file(effective));
             created_config = true;
-            for (const auto& [key, value] : action.settings) checked(runner, {"sysctl", "-w", key + "=" + value});
+            for (const auto& [key, value] : effective.settings) checked(runner, {"sysctl", "-w", key + "=" + value});
         }
     } catch (const std::exception& failure) {
         const std::string original = failure.what();
@@ -337,7 +352,7 @@ std::string Engine::undo(const Action& action) {
     const auto snapshot = decode(action, read_text(state));
     const auto persistent = sysctl_dir / ("99-zz-hnight-" + action.id + ".conf");
     if (!snapshot.settings.empty()) {
-        if (fs::exists(persistent) && read_text(persistent) != sysctl_file(action))
+        if (fs::exists(persistent) && read_text(persistent) != sysctl_file(effective_sysctl(action, snapshot)))
             throw std::runtime_error("Конфиг изменён после применения; сначала проверьте вручную: " + persistent.string());
         if (fs::is_symlink(persistent)) throw std::runtime_error("Конфиг заменён симлинком; требуется ручная проверка");
         restore_settings(snapshot, runner);

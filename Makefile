@@ -1,6 +1,6 @@
 VERSION := 0
 SUBVERSION := 2
-PATCHLEVEL := 1
+PATCHLEVEL := 2
 APP_VERSION := $(VERSION).$(SUBVERSION).$(PATCHLEVEL)
 
 CXX ?= g++
@@ -12,7 +12,7 @@ CXXFLAGS ?= -O2 -g0
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -MMD -MP -pthread
 LDFLAGS += -static -pthread
 FTXUI_LIBS := $(FTXUI_BUILD)/libftxui-component.a $(FTXUI_BUILD)/libftxui-dom.a $(FTXUI_BUILD)/libftxui-screen.a
-CORE := $(BUILD_DIR)/core.o $(BUILD_DIR)/catalog.o $(BUILD_DIR)/catalog_extra.o $(BUILD_DIR)/cleaner.o $(BUILD_DIR)/actions.o $(BUILD_DIR)/tweaks.o $(BUILD_DIR)/batch.o
+CORE := $(BUILD_DIR)/core.o $(BUILD_DIR)/catalog.o $(BUILD_DIR)/catalog_extra.o $(BUILD_DIR)/catalog_more.o $(BUILD_DIR)/cleaner.o $(BUILD_DIR)/actions.o $(BUILD_DIR)/tweaks.o $(BUILD_DIR)/batch.o
 OBJECTS := $(CORE) $(BUILD_DIR)/main.o $(BUILD_DIR)/tui.o
 
 .PHONY: all deps test check-static clean version install help

@@ -1,6 +1,6 @@
-# Каталог действий 0.2.1
+# Каталог действий 0.2.2
 
-74 действия сгруппированы по категориям. В TUI доступны меню
+98 действий сгруппированы по категориям. В TUI доступны меню
 категорий, режим «Все» с заголовками групп и поиск по названию/id.
 `hnight show ID` показывает полный impact, источник и ограничения.
 Ошибка одного действия не останавливает остальные; пропуск оставшейся очереди
@@ -20,6 +20,7 @@
 | `cpu-epp-power` | CPU EPP: экономия энергии | medium | low | low | medium |
 | `intel-no-turbo` | Intel P-state: отключение Turbo Boost | high | low | low | medium |
 | `cpu-no-boost` | CPUFreq: отключение boost | high | low | low | medium |
+| `cpu-epp-balanced-power` | CPU EPP: баланс с приоритетом экономии | medium | low | low | medium |
 
 ## Энергосбережение
 
@@ -29,6 +30,7 @@
 | `pcie-powersave` | PCIe ASPM: энергосбережение | low | low | low | medium |
 | `pcie-performance` | PCIe ASPM: приоритет задержки | low | low | low | medium |
 | `usb-autosuspend` | USB: autosuspend без HID и накопителей | low | low | low | high |
+| `usb-no-autosuspend` | USB: без autosuspend периферии | low | low | low | medium |
 
 ## Диски
 
@@ -39,6 +41,10 @@
 | `nvme-no-apst` | NVMe: отключение APST для новых устройств | medium | low | low | medium |
 | `io-nvme-none` | NVMe: планировщик none | medium | low | low | medium |
 | `io-sata-deadline` | SATA: планировщик mq-deadline | medium | low | low | medium |
+| `io-ssd-readahead` | SSD: read-ahead 128 KiB | medium | low | low | medium |
+| `io-hdd-readahead` | HDD: read-ahead 1024 KiB | medium | medium | low | medium |
+| `io-hdd-bfq` | HDD: отзывчивый планировщик BFQ | medium | low | low | medium |
+| `sata-link-performance` | SATA: без сна канала | low | low | low | medium |
 
 ## Память
 
@@ -53,6 +59,10 @@
 | `vm-writeback-bounded` | Ограничение грязного кеша: 64/256 MiB | medium | medium | low | medium |
 | `vm-map-count` | Лимит memory mappings для игр/IDE | medium | medium | low | medium |
 | `vm-zone-reclaim-off` | NUMA: отключение локального zone reclaim | medium | medium | low | medium |
+| `fs-inotify-ide` | IDE: больше наблюдателей файлов inotify | low | medium | low | low |
+| `fs-aio-capacity` | VM и базы: лимит Linux AIO 1048576 | low | low | low | low |
+| `vm-no-proactive-compaction` | Память: без фоновой proactive compaction | medium | medium | low | medium |
+| `vm-reclaim-headroom` | Память: больший запас для фонового reclaim | medium | medium | low | medium |
 
 ## Сеть и TCP
 
@@ -63,6 +73,7 @@
 | `tcp-mtu-probing` | TCP: восстановление при PMTU black hole | low | low | low | low |
 | `tcp-fastopen` | TCP Fast Open: клиент и сервер | low | low | low | medium |
 | `tcp-slow-start-idle` | TCP: без slow start после простоя | medium | medium | low | medium |
+| `net-ecn` | TCP: ECN с автоматическим fallback | medium | low | low | medium |
 
 ## Сетевые службы
 
@@ -76,6 +87,8 @@
 | `disable-winbind` | Отключение Winbind / домена Windows | low | low | low | high |
 | `disable-nfs-server` | Отключение NFS-сервера | low | low | low | high |
 | `disable-rpcbind` | Отключение rpcbind | low | low | low | high |
+| `disable-transmission` | Отключение Transmission daemon | low | low | low | high |
+| `disable-wsdd` | Отключение обнаружения Windows-сетей WSD | low | low | low | high |
 
 ## Устройства и печать
 
@@ -101,6 +114,8 @@
 | ID | Название | Производительность | ОЗУ | Диск | UX |
 | --- | --- | --- | --- | --- | --- |
 | `disable-geoclue` | Отключение геолокации (GeoClue) | low | low | low | medium |
+| `disable-ollama` | Отключение фонового Ollama | low | high | low | high |
+| `disable-syncthing` | Отключение пользовательского Syncthing | low | medium | low | high |
 
 ## Обновления и пакеты
 
@@ -135,6 +150,9 @@
 | `gnome-no-search-online` | GNOME: отключение внешних search providers | medium | low | low | medium |
 | `gnome-no-recent` | GNOME: отключение истории недавних файлов | medium | low | low | medium |
 | `gnome-no-event-sounds` | GNOME: отключение звуков интерфейса | medium | low | low | medium |
+| `gnome-no-thumbnailers` | GNOME: без внешних генераторов миниатюр | medium | low | medium | medium |
+| `gnome-no-folder-counts` | GNOME Files: без подсчёта элементов папок | medium | low | low | low |
+| `gnome-local-recursive-search` | GNOME Files: рекурсивный поиск только локально | medium | low | low | medium |
 
 ## KDE Plasma
 
@@ -145,6 +163,8 @@
 | `kde-no-blur` | KDE: отключение blur | medium | low | low | medium |
 | `kde-no-background-contrast` | KDE: отключение фонового контраста | medium | low | low | medium |
 | `kde-no-baloo` | KDE: отключение индексатора Baloo | medium | low | low | medium |
+| `kde-baloo-basic` | KDE Baloo: только базовая индексация | medium | low | medium | medium |
+| `disable-kde-rdp` | KDE: отключение KRdp server | low | low | low | high |
 
 ## Hyprland
 
@@ -155,6 +175,10 @@
 | `hypr-no-shadows` | Hyprland: отключение теней | medium | low | low | medium |
 | `hypr-touchpad-typing` | Hyprland: блокировка тачпада при печати | medium | low | low | medium |
 | `hypr-touchpad-tap` | Hyprland: касание тачпада как клик | medium | low | low | medium |
+| `hypr-vfr` | Hyprland: экономия кадров в простое (VFR) | medium | low | low | low |
+| `hypr-vrr-fullscreen` | Hyprland: VRR только для fullscreen | low | low | low | medium |
+| `hypr-no-drag-animations` | Hyprland: без анимаций перемещения и resize | low | low | low | low |
+| `hypr-opaque-windows` | Hyprland: непрозрачные окна | low | low | low | medium |
 
 Системные параметры требуют sudo; desktop-настройки выполняются без sudo в сеансе владельца.
 Sysfs действует до reboot, Hyprland — до reload/завершения сеанса.

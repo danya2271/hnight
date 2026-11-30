@@ -46,6 +46,10 @@ check(["list", "--apply"], False)
 check(["plan", "manual-hardware"], False, "Неизвестное")
 for action in ("cpu-performance", "gnome-no-animations", "kde-no-blur", "hypr-no-blur", "vm-writeback-bounded"):
     check(["plan", action], True)
+for action, category in (("fs-inotify-ide", "Память"), ("io-hdd-bfq", "Диски"),
+                         ("gnome-no-thumbnailers", "GNOME"), ("kde-baloo-basic", "KDE Plasma"),
+                         ("hypr-vfr", "Hyprland"), ("disable-ollama", "Фоновые службы")):
+    check(["show", action], True, "Категория: " + category)
 with tempfile.TemporaryDirectory(prefix="hnight-cli-") as temporary:
     directory = Path(temporary)
     missing = directory / "missing"

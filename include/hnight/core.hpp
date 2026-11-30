@@ -72,6 +72,10 @@ struct Action {
     std::string category = "Службы";
     bool user_scope = false;
     std::string conflict_group = {};
+    // Block queue options apply only to whole sd*/nvme* disks of this type.
+    std::string block_device_type = {};
+    // Resource ceilings can be raised without lowering larger existing values.
+    bool minimum_settings = false;
 };
 const std::vector<Action>& catalog();
 const std::vector<std::string>& action_categories();
@@ -102,6 +106,7 @@ struct Engine {
 Engine engine_for(const Action& action);
 fs::path user_state_path();
 void extend_catalog(std::vector<Action>& actions);
+void extend_more_catalog(std::vector<Action>& actions);
 bool extended_kind(Kind kind);
 std::string tweak_unavailable(const Action& action, const Engine& engine);
 std::string tweak_details(const Action& action, const Engine& engine);

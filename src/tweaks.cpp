@@ -61,7 +61,25 @@ std::map<std::string, std::string> targets(const Action& action, const Engine& e
         if (code != 0 && code != GLOB_NOMATCH) { globfree(&matches); throw std::runtime_error("Ошибка поиска sysfs"); }
         for (std::size_t i = 0; i < matches.gl_pathc; ++i) {
             const fs::path path = matches.gl_pathv[i];
-            if (action.id == "usb-autosuspend") {
+            if (!action.block_device_type.empty()) {
+                const auto disk = path.parent_path().parent_path();
+                const auto name = disk.filename().string();
+                const bool sd = name.starts_with("sd") && name.size() > 2 &&
+                    std::all_of(name.begin() + 2, name.end(), [](unsigned char c) { return c >= 'a' && c <= 'z'; });
+                const bool nvme = name.starts_with("nvme") && name.find('n', 4) != std::string::npos;
+                if ((!sd && !nvme) || fs::exists(disk / "partition") || !fs::exists(disk / "device")) continue;
+                const auto rotation = path.parent_path() / "rotational";
+                if (!fs::exists(rotation)) continue;
+                const auto expected = action.block_device_type == "hdd" ? "1" : "0";
+                if (trim(read_text(rotation)) != expected) continue;
+                if (!fs::exists(disk / "ro") || trim(read_text(disk / "ro")) != "0") continue;
+                const auto canonical = fs::canonical(disk);
+                bool excluded = false;
+                for (const auto& part : canonical)
+                    if (part == "virtual" || part.string().starts_with("usb")) excluded = true;
+                if (excluded) continue;
+            }
+            if (action.id == "usb-autosuspend" || action.id == "usb-no-autosuspend") {
                 const auto device = path.parent_path().parent_path();
                 if (!fs::exists(device / "idVendor")) continue; // Skip interfaces and virtual entries.
                 bool skip = false;

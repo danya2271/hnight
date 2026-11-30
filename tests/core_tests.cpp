@@ -380,6 +380,160 @@ void writeback_restore() {
     instance.undo(find_action("vm-writeback-bounded"));
     expect(fake.settings == original, "Writeback undo restores original ratio mode and values");
 }
+
+void resource_limits() {
+    Temp temp;
+    FakeSystem fake;
+    fake.settings = {{"fs.inotify.max_user_watches", "1048576"}, {"fs.inotify.max_user_instances", "128"},
+                     {"fs.aio-max-nr", "2097152"}};
+    const auto original = fake.settings;
+    auto instance = engine(temp, fake);
+    const auto action = find_action("fs-inotify-ide");
+    const auto plan = plan_action(action, instance.runner);
+    expect(plan.find("fs.inotify.max_user_watches: 1048576 -> 1048576") != std::string::npos,
+        "Preview retains larger existing limits");
+    instance.apply(action);
+    expect(fake.settings.at("fs.inotify.max_user_watches") == "1048576", "inotify never lowers higher watch limits");
+    expect(fake.settings.at("fs.inotify.max_user_instances") == "1024", "inotify raises insufficient instance limits");
+    const auto config = instance.sysctl_dir / "99-zz-hnight-fs-inotify-ide.conf";
+    expect(read_text(config).find("fs.inotify.max_user_watches = 1048576") != std::string::npos,
+        "Persistent configuration matches the actual raised-only limits");
+    instance.undo(action);
+    expect(fake.settings == original && !fs::exists(config), "Raised-only limits restore originals and remove config");
+    instance.apply(find_action("fs-aio-capacity"));
+    expect(fake.settings.at("fs.aio-max-nr") == "2097152", "Larger AIO ceiling preserved");
+    instance.undo(find_action("fs-aio-capacity"));
+    fake.fail_once = "'fs.inotify.max_user_watches=1048576'";
+    rejects([&] { instance.apply(action); }, "Partial resource-limit failure reported");
+    expect(fake.settings == original, "Partial resource-limit failure restores all original values");
+    expect(!fs::exists(config) && !fs::exists(instance.state_dir / "fs-inotify-ide.state"),
+        "Resource-limit automatic rollback removes owned files");
+}
+
+void block_device_selection() {
+    Temp temp;
+    FakeSystem fake;
+    auto instance = engine(temp, fake);
+    instance.sysfs_root = temp.path / "sys";
+    auto disk = [&](const std::string& name, const std::string& rotation, bool physical = true) {
+        const auto path = instance.sysfs_root / "block" / name;
+        put(path / "queue/rotational", rotation + "\n");
+        put(path / "queue/read_ahead_kb", "512\n");
+        put(path / "queue/scheduler", "[mq-deadline] none bfq\n");
+        put(path / "ro", "0\n");
+        if (physical) fs::create_directories(path / "device");
+        return path;
+    };
+    const auto hdd = disk("sda", "1");
+    const auto ssd = disk("sdb", "0");
+    const auto nvme = disk("nvme0n1", "0");
+    const auto loop = disk("loop0", "0", false);
+    const auto zram = disk("zram0", "0", false);
+    const auto partition = disk("sdc1", "1");
+    put(partition / "partition", "1\n");
+    const auto virtual_disk = disk("dm-0", "0");
+    const auto usb = disk("sdd", "0");
+    const auto usb_target = instance.sysfs_root / "devices/usb1/1-1/block/sdd";
+    fs::create_directories(usb_target.parent_path());
+    fs::rename(usb, usb_target);
+    fs::create_directory_symlink(usb_target, usb);
+    instance.apply(find_action("io-ssd-readahead"));
+    expect(trim(read_text(ssd / "queue/read_ahead_kb")) == "128" &&
+        trim(read_text(nvme / "queue/read_ahead_kb")) == "128", "SSD profile changes SATA SSD and NVMe");
+    for (const auto& path : {hdd, loop, zram, partition, virtual_disk, usb})
+        expect(trim(read_text(path / "queue/read_ahead_kb")) == "512", "SSD profile excludes unrelated disk: " + path.filename().string());
+    instance.undo(find_action("io-ssd-readahead"));
+    expect(trim(read_text(ssd / "queue/read_ahead_kb")) == "512", "SSD read-ahead original restored");
+    instance.apply(find_action("io-hdd-readahead"));
+    expect(trim(read_text(hdd / "queue/read_ahead_kb")) == "1024" &&
+        trim(read_text(ssd / "queue/read_ahead_kb")) == "512", "HDD read-ahead changes only rotating disks");
+    instance.undo(find_action("io-hdd-readahead"));
+    expect(trim(read_text(hdd / "queue/read_ahead_kb")) == "512", "HDD read-ahead restored");
+    instance.apply(find_action("io-hdd-bfq"));
+    expect(trim(read_text(hdd / "queue/scheduler")) == "bfq", "BFQ applies on supported HDD");
+    put(hdd / "queue/scheduler", "[bfq] mq-deadline none\n"); // Real sysfs keeps the available list.
+    rejects([&] { instance.apply(find_action("io-sata-deadline")); }, "Overlapping scheduler profiles conflict");
+    instance.undo(find_action("io-hdd-bfq"));
+    expect(trim(read_text(hdd / "queue/scheduler")) == "mq-deadline", "HDD scheduler original restored");
+    put(hdd / "queue/scheduler", "[mq-deadline] none\n");
+    rejects([&] { instance.apply(find_action("io-hdd-bfq")); }, "Unsupported BFQ refused without module loading");
+    expect(find_action("io-hdd-bfq").conflict_group == find_action("io-sata-deadline").conflict_group &&
+        !find_action("io-hdd-bfq").conflict_group.empty(), "SATA scheduler profiles share a conflict group");
+}
+
+void usb_runtime_profiles() {
+    Temp temp;
+    FakeSystem fake;
+    auto instance = engine(temp, fake);
+    instance.sysfs_root = temp.path / "sys";
+    auto device = [&](const std::string& name, const std::string& type) {
+        const auto path = instance.sysfs_root / "bus/usb/devices" / name;
+        put(path / "idVendor", "1234\n");
+        put(path / "bDeviceClass", type + "\n");
+        put(path / "power/control", "on\n");
+        return path;
+    };
+    const auto camera = device("1-1", "0e");
+    const auto composite = device("1-2", "00");
+    put(composite / "1-2:1.0/bInterfaceClass", "03\n");
+    const auto storage = device("1-3", "08");
+    const auto hub = device("usb1", "09");
+    instance.apply(find_action("usb-autosuspend"));
+    expect(trim(read_text(camera / "power/control")) == "auto", "USB autosuspend enabled for eligible camera");
+    for (const auto& path : {composite, storage, hub})
+        expect(trim(read_text(path / "power/control")) == "on", "USB excludes HID composite, storage and hubs");
+    rejects([&] { instance.apply(find_action("usb-no-autosuspend")); }, "Inverse USB profiles conflict");
+    instance.undo(find_action("usb-autosuspend"));
+    put(camera / "power/control", "auto\n");
+    instance.apply(find_action("usb-no-autosuspend"));
+    expect(trim(read_text(camera / "power/control")) == "on", "USB compatibility profile prevents autosuspend");
+    instance.undo(find_action("usb-no-autosuspend"));
+    expect(trim(read_text(camera / "power/control")) == "auto", "USB compatibility profile restores autosuspend");
+    expect(find_action("sata-link-power").conflict_group == find_action("sata-link-performance").conflict_group &&
+        !find_action("sata-link-power").conflict_group.empty(), "SATA power profiles share a conflict group");
+}
+
+void additional_desktop_settings() {
+    Temp temp;
+    FakeSystem fake;
+    auto instance = engine(temp, fake);
+    std::string value = "__HNIGHT_UNSET__";
+    bool deleted = false;
+    instance.runner = [&](const Command& command) -> Result {
+        if (command[0] == "qdbus6") return {127, "not installed"};
+        if (command[0] == "kreadconfig6") return {0, value};
+        if (command[0] == "kwriteconfig6") {
+            deleted = command.back() == "--delete";
+            value = deleted ? "__HNIGHT_UNSET__" : command.back();
+            return {};
+        }
+        throw std::runtime_error("Unexpected KConfig command");
+    };
+    instance.apply(find_action("kde-baloo-basic"));
+    expect(value == "true", "Baloo basic indexing written");
+    instance.undo(find_action("kde-baloo-basic"));
+    expect(deleted && value == "__HNIGHT_UNSET__", "Unset Baloo key restored by deletion");
+    std::map<std::string, std::string> hypr{{"misc:animate_manual_resizes", "true"},
+        {"misc:animate_mouse_windowdragging", "true"}};
+    bool fail = true;
+    instance.runner = [&](const Command& command) -> Result {
+        if (command[0] != "hyprctl") throw std::runtime_error("Unexpected Hyprland command");
+        const auto& key = command.at(2);
+        if (command[1] == "getoption") return {0, "bool: " + hypr.at(key) + "\nset: true\n"};
+        if (key == "misc:animate_mouse_windowdragging" && command.at(3) == "false" && fail) {
+            fail = false; return {1, "injected compositor error"};
+        }
+        hypr[key] = command.at(3); return {0, "ok"};
+    };
+    rejects([&] { instance.apply(find_action("hypr-no-drag-animations")); }, "Compound compositor error reported");
+    expect(hypr.at("misc:animate_manual_resizes") == "true" && hypr.at("misc:animate_mouse_windowdragging") == "true",
+        "Compound compositor failure restores earlier keywords");
+    instance.apply(find_action("hypr-no-drag-animations"));
+    expect(hypr.at("misc:animate_manual_resizes") == "false" && hypr.at("misc:animate_mouse_windowdragging") == "false",
+        "Compound compositor option changes both keywords");
+    instance.undo(find_action("hypr-no-drag-animations"));
+    expect(hypr.at("misc:animate_manual_resizes") == "true", "Compound compositor undo restores originals");
+}
 } // namespace
 
 int main() {
@@ -392,6 +546,10 @@ int main() {
         hardware_and_desktop_rollback();
         batch_execution();
         writeback_restore();
+        resource_limits();
+        block_device_selection();
+        usb_runtime_profiles();
+        additional_desktop_settings();
         std::cout << "PASS: " << assertions << " assertions (configuration, safe cleanup, transactional rollback, process execution)\n";
         return 0;
     } catch (const std::exception& error) {

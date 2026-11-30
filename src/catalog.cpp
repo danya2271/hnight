@@ -110,6 +110,7 @@ const std::vector<Action>& catalog() {
           if (item.id == "enable-fstrim" || item.id == "enable-logrotate") item.category = "Диски";
       }
       extend_catalog(items);
+      extend_more_catalog(items);
       const std::map<std::string, std::vector<std::string>> groups{
           {"Устройства и печать", {"disable-cups", "disable-cups-browsed", "disable-bluetooth",
               "disable-modemmanager", "disable-saned", "disable-colord", "disable-bolt"}},
@@ -126,6 +127,9 @@ const std::vector<Action>& catalog() {
           {"KDE Plasma", {"disable-kdeconnect"}}
       };
       for (auto& item : items) {
+          if (item.id == "usb-autosuspend") item.conflict_group = "usb-runtime-pm";
+          if (item.id == "sata-link-power") item.conflict_group = "sata-link-power";
+          if (item.id == "io-sata-deadline") item.conflict_group = "sd-io-scheduler";
           if (item.category == "Службы") item.category = "Фоновые службы";
           if (item.category == "Сеть") item.category = "Сеть и TCP";
           if (item.category == "CPU и питание")
