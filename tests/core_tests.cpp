@@ -45,6 +45,9 @@ struct FakeSystem {
     std::vector<Command> calls;
     std::string fail_once;
     bool fail_rollback = false;
+    std::string irqbalance_properties =
+        "ExecStart={ path=/usr/bin/irqbalance ; argv[]=/usr/bin/irqbalance --foreground $IRQBALANCE_ARGS ; ignore_errors=no ; }\n"
+        "Environment=\nUnsetEnvironment=\n";
     Result operator()(const Command& command) {
         calls.push_back(command);
         const auto text = command_text(command);
@@ -66,7 +69,10 @@ struct FakeSystem {
             }
         }
         if (command[0] != "systemctl") throw std::runtime_error("Unexpected command: " + text);
+        if (command[1] == "daemon-reload") return {};
         if (command[1] == "show") {
+            if (command[3].find("ExecStart,Environment") != std::string::npos)
+                return {0, irqbalance_properties};
             std::ostringstream output;
             for (std::size_t i = 2; i < command.size(); ++i) {
                 const auto& name = command[i];
@@ -93,7 +99,7 @@ struct FakeSystem {
             else if (command[1] == "mask") unit.enabled = runtime ? "masked-runtime" : "masked";
             else if (command[1] == "unmask") { if (unit.enabled.starts_with("masked")) unit.enabled = "disabled"; }
             else if (command[1] == "stop") unit.active = "inactive";
-            else if (command[1] == "start") unit.active = "active";
+            else if (command[1] == "start" || command[1] == "restart") unit.active = "active";
             else throw std::runtime_error("Unexpected operation: " + text);
         }
         return {};
@@ -230,6 +236,188 @@ void service_rollback() {
     expect(fake.units.at("extreme-nic-tune.service").enabled == "enabled", "Local unit enablement restored");
 }
 
+void irqbalance_configuration() {
+    Temp temp;
+    FakeSystem fake;
+    auto instance = engine(temp, fake);
+    instance.os_release = temp.path / "os-release";
+    instance.systemd_dir = temp.path / "etc/systemd/system";
+    put(instance.os_release, "ID=cachyos\nID_LIKE='arch'\n");
+    const auto action = find_action("enable-irqbalance");
+    const auto state = instance.state_dir / "enable-irqbalance.state";
+    const auto config = instance.systemd_dir / "irqbalance.service.d/90-hnight.conf";
+    int installs = 0;
+    bool install_failure = false, install_missing_unit = false, blocked_restart = false;
+    instance.runner = [&](const Command& command) -> Result {
+        if (command[0] == "pacman" || command[0] == "env") {
+            fake.calls.push_back(command);
+            ++installs;
+            if (install_failure) return {1, "package install failed"};
+            if (!install_missing_unit)
+                fake.units["irqbalance.service"] = unit("irqbalance.service", "enabled", "active");
+            return {};
+        }
+        if (blocked_restart && command[0] == "systemctl" && command[1] == "restart") {
+            fake.calls.push_back(command);
+            fake.units.at("irqbalance.service").active = "inactive";
+            return {};
+        }
+        return fake(command);
+    };
+    expect(irqbalance_install_command(instance.os_release) ==
+        Command({"pacman", "-S", "--needed", "--noconfirm", "irqbalance"}), "Arch installs without partial-upgrade -Sy");
+    const auto before = fake.calls.size();
+    const auto plan = plan_action(action, instance.runner);
+    expect(plan.find("interval=10") != std::string::npos && plan.find("migrateval=4") != std::string::npos,
+        "Read-only plan explains the automatic profile");
+    expect(installs == 0 && !fs::exists(state) && !fs::exists(config), "Plan never installs or writes configuration");
+    expect(fake.calls.size() > before, "Read-only plan probes service availability");
+
+    const auto applied = instance.apply(action);
+    expect(installs == 1 && applied.find("установлен") != std::string::npos, "Missing irqbalance installed on apply");
+    const auto profile = read_text(config);
+    expect(profile.find("--interval=10 --migrateval=4") != std::string::npos, "Conservative balancing settings written");
+    expect(profile.find("UnsetEnvironment=IRQBALANCE_ONESHOT IRQBALANCE_DEBUG") != std::string::npos,
+        "Presence-based oneshot/debug variables explicitly unset");
+    expect(profile.find("IRQBALANCE_BANNED_CPULIST=") != std::string::npos &&
+        profile.find("Environment=IRQBALANCE_BANNED_CPULIST=") == std::string::npos,
+        "Only empty CPU masks removed; automatic CPU isolation remains available");
+    expect(fake.units.at("irqbalance.service").enabled == "enabled" &&
+        fake.units.at("irqbalance.service").active == "active", "New daemon enabled and running");
+    rejects([&] { instance.apply(action); }, "Repeated irqbalance apply preserves snapshot");
+    expect(installs == 1, "Repeated apply never reinstalls package");
+    put(config, "external edit");
+    const auto calls_before_undo = fake.calls.size();
+    rejects([&] { instance.undo(action); }, "Externally edited irqbalance drop-in prevents undo");
+    expect(fake.calls.size() == calls_before_undo && fs::exists(state), "Conflict checked before any service mutation");
+    put(config, profile);
+    instance.undo(action);
+    expect(!fs::exists(state) && !fs::exists(config), "Undo removes only managed profile and snapshot");
+    expect(fake.units.at("irqbalance.service").enabled == "disabled" &&
+        fake.units.at("irqbalance.service").active == "inactive", "Auto-start from package installation not retained on undo");
+    expect(installs == 1 && fake.units.contains("irqbalance.service"), "Undo keeps installed package");
+
+    const auto environment = temp.path / "irqbalance.env";
+    const auto original_environment = "# original configuration\nIRQBALANCE_ONESHOT=\"no\"\n"
+        "IRQBALANCE_BANNED_CPULIST=\"6-7\"\n"
+        "IRQBALANCE_ARGS=\"--oneshot --debug --interval=1 --migrateval=1 --banirq=43 --banmod=vfio_pci --deepestcache=3\"\n";
+    put(environment, original_environment);
+    fake.irqbalance_properties += "EnvironmentFiles=" + environment.string() + " (ignore_errors=no)\n";
+    fake.units["irqbalance.service"] = unit("irqbalance.service", "enabled-runtime", "active");
+    fake.fail_once = "'restart' 'irqbalance.service'";
+    rejects([&] { instance.apply(action); }, "Restart failure reported");
+    expect(!fs::exists(config) && !fs::exists(state), "Failed existing-service apply rolls back managed files");
+    expect(fake.units.at("irqbalance.service").enabled == "enabled-runtime" &&
+        fake.units.at("irqbalance.service").active == "active", "Running daemon original state restored on failure");
+    instance.apply(action);
+    const auto tailored = read_text(config);
+    expect(tailored.find("--banirq=43") != std::string::npos && tailored.find("--banmod=vfio_pci") != std::string::npos &&
+        tailored.find("--deepestcache=3") != std::string::npos, "Manual IRQ bans and cache policy preserved");
+    expect(tailored.find("--oneshot") == std::string::npos && tailored.find("--debug") == std::string::npos &&
+        tailored.find("--interval=1 ") == std::string::npos && tailored.find("--migrateval=1 ") == std::string::npos,
+        "Only managed runtime and migration arguments replaced");
+    expect(read_text(environment) == original_environment, "Distribution configuration never rewritten");
+    expect(installs == 1, "Existing service does not invoke package manager");
+    instance.undo(action);
+    expect(fake.units.at("irqbalance.service").enabled == "enabled-runtime" &&
+        fake.units.at("irqbalance.service").active == "active", "Undo restarts previously running daemon with original config");
+    const auto saved_properties = fake.irqbalance_properties;
+    const auto optional = temp.path / "missing.env";
+    fake.irqbalance_properties =
+        "ExecStart={ path=/usr/sbin/irqbalance ; argv[]=/usr/sbin/irqbalance -o $IRQBALANCE_ARGS ; ignore_errors=no ; }\n"
+        "Environment=\"IRQBALANCE_ARGS=-t 2 -e 2 -i43 --banmod vfio_pci --policyscript='/path/with space/policy'\"\n"
+        "EnvironmentFiles=" + optional.string() + " (ignore_errors=yes)\nUnsetEnvironment=\n";
+    const auto inline_profile = irqbalance_profile(instance);
+    expect(inline_profile.find("-i43") != std::string::npos &&
+        inline_profile.find("\"--banmod\" \"vfio_pci\"") != std::string::npos &&
+        inline_profile.find("\"--policyscript=/path/with space/policy\"") != std::string::npos,
+        "Inline environment, short bans, quoting and optional environment file parsed");
+    expect(inline_profile.find("ExecStart=:/usr/sbin/irqbalance") != std::string::npos &&
+        inline_profile.find("\"-o\"") == std::string::npos, "Debian executable retained and oneshot removed");
+    fake.irqbalance_properties += "UnsetEnvironment=IRQBALANCE_ARGS\n";
+    expect(irqbalance_profile(instance).find("-i43") != std::string::npos,
+        "ExecStart expansion precedes UnsetEnvironment so manual bans are preserved");
+    for (const auto* invalid : {"--one", "-od", "--", "--version", "--banirq", "--interval --banirq=43"}) {
+        fake.irqbalance_properties =
+            "ExecStart={ path=/usr/bin/irqbalance ; argv[]=/usr/bin/irqbalance $IRQBALANCE_ARGS ; ignore_errors=no ; }\n"
+            "Environment=\"IRQBALANCE_ARGS=" + std::string(invalid) + "\"\n";
+        rejects([&] { (void)irqbalance_profile(instance); }, "Ambiguous/invalid option rejected before any mutation");
+    }
+    fake.irqbalance_properties = saved_properties;
+    if (fs::exists("/usr/bin/systemd-analyze")) {
+        const auto verification = temp.path / "verify";
+        put(verification / "irqbalance.service",
+            "[Unit]\nDescription=Test irqbalance configuration\n[Service]\nExecStart=/usr/bin/true\n[Install]\nWantedBy=multi-user.target\n");
+        auto verified = tailored;
+        const auto executable = verified.find("/usr/bin/irqbalance");
+        verified.replace(executable, std::string("/usr/bin/irqbalance").size(), "/usr/bin/true");
+        put(verification / "irqbalance.service.d/90-hnight.conf", verified);
+        const auto result = run_command({"systemd-analyze", "verify", (verification / "irqbalance.service").string()});
+        expect(result.code == 0, "Generated irqbalance drop-in accepted by systemd: " + result.output);
+    }
+
+    fake.units["irqbalance.service"].enabled = "masked";
+    const auto calls_before_masked = fake.calls.size();
+    rejects([&] { instance.apply(action); }, "Masked service is not silently unmasked or reinstalled");
+    expect(installs == 1 && fake.calls.size() == calls_before_masked + 1 && !fs::exists(state),
+        "Masked preflight makes no changes");
+    fake.units.clear();
+    install_failure = true;
+    std::string failure;
+    try { instance.apply(action); } catch (const std::exception& error) { failure = error.what(); }
+    expect(failure.find("package install failed") != std::string::npos && !fs::exists(config) && !fs::exists(state),
+        "Failed install retains original error and leaves no applied marker");
+    install_failure = false;
+    install_missing_unit = true;
+    rejects([&] { instance.apply(action); }, "Successful package command without service is rejected");
+    expect(!fs::exists(state) && !fs::exists(config), "No false success when unit missing after installation");
+    install_missing_unit = false;
+    blocked_restart = true;
+    rejects([&] { instance.apply(action); }, "Condition-skipped service is not reported as running");
+    expect(fake.units.at("irqbalance.service").active == "inactive" && !fs::exists(state) && !fs::exists(config),
+        "Skipped start rolled back to disabled new service");
+    blocked_restart = false;
+    fake.units.clear();
+    put(instance.os_release, "ID=fedora\n");
+    const auto before_unknown = installs;
+    rejects([&] { instance.apply(action); }, "Unsupported distro receives manual-install guidance");
+    expect(installs == before_unknown && !fs::exists(state), "Unknown distro does not invoke any package manager");
+    put(instance.os_release, "ID=ubuntu\nID_LIKE=debian\n");
+    const auto install = irqbalance_install_command(instance.os_release);
+    expect(install == Command({"env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-y", "--no-install-recommends",
+        "-o", "Dpkg::Options::=--force-confold", "install", "irqbalance"}), "Apt installs noninteractively and preserves conffiles");
+    instance.apply(action);
+    expect(fake.calls.end() != std::find(fake.calls.begin(), fake.calls.end(), install), "Ubuntu backend invoked on missing service");
+    instance.undo(action);
+    for (const auto* release : {"ID=debian\n", "ID=linuxmint\nID_LIKE='ubuntu debian'\n", "ID=derivative\nID_LIKE=ubuntu\n"}) {
+        put(instance.os_release, release);
+        expect(irqbalance_install_command(instance.os_release) == install, "Debian/Mint/Ubuntu derivative use apt backend");
+    }
+    instance.runner = [](const Command&) -> Result { return {1, "systemd bus unavailable"}; };
+    rejects([&] { instance.apply(action); }, "Missing systemd bus prevents package installation");
+    expect(!fs::exists(state), "Offline apply never writes applied marker");
+
+    instance.runner = [&](const Command& command) -> Result { return fake(command); };
+    fake.units["irqbalance.service"] = unit("irqbalance.service", "disabled", "inactive");
+    fake.fail_once = "'restart' 'irqbalance.service'";
+    fake.fail_rollback = true;
+    rejects([&] { instance.apply(action); }, "Rollback failure surfaced");
+    expect(fs::exists(state), "Rollback failure retains irqbalance snapshot");
+    fake.fail_rollback = false;
+    instance.undo(action);
+    expect(!fs::exists(state) && fake.units.at("irqbalance.service").active == "inactive", "Undo can retry incomplete rollback");
+
+    put(config, "foreign config");
+    rejects([&] { instance.apply(action); }, "Preexisting drop-in is never overwritten");
+    expect(read_text(config) == "foreign config" && !fs::exists(state), "Preexisting drop-in preserved");
+    fs::remove(config);
+    fs::remove_all(config.parent_path());
+    fs::create_directories(temp.path / "outside");
+    fs::create_directory_symlink(temp.path / "outside", config.parent_path());
+    rejects([&] { instance.apply(action); }, "Symlinked drop-in directory rejected");
+    expect(!fs::exists(temp.path / "outside/90-hnight.conf") && !fs::exists(state), "No writes through directory symlink");
+}
+
 void catalog_and_runner() {
     std::set<std::string> ids;
     const auto& categories = action_categories();
@@ -253,6 +441,11 @@ void catalog_and_runner() {
     const auto result = run_command({"printf", "%s", "$(echo unsafe);literal"});
     expect(result.code == 0 && result.output == "$(echo unsafe);literal", "Arguments bypass the shell");
     expect(run_command({"false"}).code == 1, "Child exit status propagated");
+    const Runner offline = [](const Command&) -> Result { return {1, "systemd bus unavailable"}; };
+    const auto offline_plan = plan_action(find_action("disable-ollama"), offline);
+    expect(offline_plan.find("Отключение фонового Ollama") != std::string::npos &&
+        offline_plan.find("systemd bus unavailable") != std::string::npos &&
+        offline_plan.find("Недоступно:") != std::string::npos, "Offline plan keeps description and explains missing systemd");
 }
 
 void hardware_and_desktop_rollback() {
@@ -542,6 +735,7 @@ int main() {
         cleanup();
         sysctl_rollback();
         service_rollback();
+        irqbalance_configuration();
         catalog_and_runner();
         hardware_and_desktop_rollback();
         batch_execution();

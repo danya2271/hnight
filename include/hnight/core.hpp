@@ -49,6 +49,7 @@ struct Host {
     bool zram = false;
 };
 Host inspect_host();
+std::string distribution_family(const fs::path& os_release = "/etc/os-release");
 std::string host_report(const Host& host);
 
 struct Impact {
@@ -100,10 +101,14 @@ struct Engine {
     Runner runner = run_command;
     bool require_root = true;
     fs::path sysfs_root = "/sys";
+    fs::path os_release = "/etc/os-release";
+    fs::path systemd_dir = "/etc/systemd/system";
     std::string apply(const Action& action);
     std::string undo(const Action& action);
 };
 Engine engine_for(const Action& action);
+Command irqbalance_install_command(const fs::path& os_release = "/etc/os-release");
+std::string irqbalance_profile(const Engine& engine);
 fs::path user_state_path();
 void extend_catalog(std::vector<Action>& actions);
 void extend_more_catalog(std::vector<Action>& actions);

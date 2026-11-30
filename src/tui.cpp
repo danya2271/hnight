@@ -119,7 +119,10 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
                         const auto found = units.find(name);
                         if (found != units.end() && found->second.load != "not-found") installed = true;
                     }
-                    if (!installed) state.unavailable_reason = "Соответствующие службы не установлены.";
+                    if (!installed && action.id == "enable-irqbalance") {
+                        try { (void)irqbalance_install_command(); }
+                        catch (const std::exception& error) { state.unavailable_reason = error.what(); }
+                    } else if (!installed) state.unavailable_reason = "Соответствующие службы не установлены.";
                 }
             }
             if (!state.unavailable_reason.empty()) state.available = false;

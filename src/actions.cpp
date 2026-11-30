@@ -68,6 +68,8 @@ void write_new(const fs::path& path, const std::string& content) {
 struct Snapshot {
     std::map<std::string, Unit> units;
     std::map<std::string, std::string> settings;
+    bool irqbalance = false;
+    std::string irqbalance_config;
 };
 
 std::string encode(const Action& action, const Snapshot& snapshot) {
@@ -78,6 +80,7 @@ std::string encode(const Action& action, const Snapshot& snapshot) {
                << std::quoted(unit.active) << ' ' << std::quoted(unit.fragment) << '\n';
     for (const auto& [key, value] : snapshot.settings)
         output << "sysctl " << std::quoted(key) << ' ' << std::quoted(value) << '\n';
+    if (snapshot.irqbalance) output << "irqbalance " << std::quoted(snapshot.irqbalance_config) << '\n';
     output << "end\n";
     return output.str();
 }
@@ -91,6 +94,11 @@ Snapshot decode(const Action& action, const std::string& data) {
     bool complete = false;
     while (input >> type) {
         if (type == "end") { complete = true; break; }
+        if (type == "irqbalance" && action.id == "enable-irqbalance" && !snapshot.irqbalance) {
+            if (!(input >> std::quoted(snapshot.irqbalance_config))) throw std::runtime_error("Обрезанный снимок irqbalance");
+            snapshot.irqbalance = true;
+            continue;
+        }
         if (!(input >> std::quoted(key) >> std::quoted(value))) throw std::runtime_error("Обрезанный снимок");
         if (type == "unit") {
             Unit unit;
@@ -134,6 +142,39 @@ void restore_units(const Snapshot& snapshot, const Runner& runner) {
         if (unit.enabled == "masked") checked(runner, {"systemctl", "mask", name});
         else if (unit.enabled == "masked-runtime") checked(runner, {"systemctl", "mask", "--runtime", name});
     }
+}
+
+fs::path irqbalance_file(const Engine& engine) {
+    return engine.systemd_dir / "irqbalance.service.d/90-hnight.conf";
+}
+
+void safe_config_directory(const fs::path& directory) {
+    fs::path current;
+    for (const auto& part : directory) {
+        current /= part;
+        if (fs::is_symlink(current)) throw std::runtime_error("Каталог конфигурации заменён ссылкой: " + current.string());
+    }
+    fs::create_directories(directory);
+    struct stat status{};
+    if (lstat(directory.c_str(), &status) != 0 || !S_ISDIR(status.st_mode) ||
+        status.st_uid != geteuid() || (status.st_mode & 0022) != 0)
+        throw std::runtime_error("Небезопасный каталог конфигурации: " + directory.string());
+}
+
+void restore_irqbalance(const Snapshot& snapshot, const Engine& engine) {
+    const auto config = irqbalance_file(engine);
+    safe_config_directory(config.parent_path());
+    if (fs::is_symlink(config) || (fs::exists(config) &&
+        (!fs::is_regular_file(config) || snapshot.irqbalance_config.empty() || read_text(config) != snapshot.irqbalance_config)))
+        throw std::runtime_error("Конфиг irqbalance изменён извне; проверьте вручную: " + config.string());
+    const auto current = inspect_units({"irqbalance.service"}, engine.runner);
+    const auto found = current.find("irqbalance.service");
+    const bool installed = found != current.end() && found->second.load != "not-found";
+    // Stop first so an originally active daemon starts with its original config.
+    if (installed) checked(engine.runner, {"systemctl", "stop", "irqbalance.service"});
+    if (fs::exists(config)) fs::remove(config);
+    checked(engine.runner, {"systemctl", "daemon-reload"});
+    if (installed) restore_units(snapshot, engine.runner);
 }
 
 std::string sysctl_file(const Action& action) {
@@ -228,6 +269,12 @@ std::string availability(const Action& action, const Runner& runner) {
             if (local_unit(unit)) output += " (локальный unit: disable/stop без mask)";
             output += '\n';
         }
+        if (output.empty() && action.id == "enable-irqbalance") {
+            try {
+                return "irqbalance не установлен. При применении: " + command_text(irqbalance_install_command()) +
+                    "\nПосле установки будет создан профиль постоянной балансировки IRQ.\n";
+            } catch (const std::exception& error) { return std::string("Недоступно: ") + error.what() + '\n'; }
+        }
         return output.empty() ? "Соответствующие units не установлены\n" : output;
     }
     std::string output;
@@ -242,10 +289,17 @@ std::string availability(const Action& action, const Runner& runner) {
 }
 
 std::string plan_action(const Action& action, const Runner& runner) {
-    std::string output = describe(action) + "\nТекущее состояние:\n" + availability(action, runner);
+    std::string output = describe(action) + "\nТекущее состояние:\n";
+    try { output += availability(action, runner); }
+    catch (const std::exception& error) { output += std::string("Недоступно: ") + error.what() + '\n'; }
     if (action.kind == Kind::DisableUnits)
         output += "\nПлан: сохранить состояния units; disable --now; mask vendor-units. Локальные units только disable/stop.\n";
-    if (action.kind == Kind::EnableUnits)
+    if (action.id == "enable-irqbalance")
+        output += "\nПлан: при отсутствии установить пакет irqbalance (pacman/apt-get); сохранить состояние службы; "
+            "создать /etc/systemd/system/irqbalance.service.d/90-hnight.conf; "
+            "убрать oneshot/debug, задать interval=10 и migrateval=4; сохранить остальные аргументы и запреты CPU/IRQ; "
+            "daemon-reload, enable и restart с проверкой active/enabled. ВЫКЛ удалит профиль и восстановит службу; пакет останется.\n";
+    else if (action.kind == Kind::EnableUnits)
         output += "\nПлан: сохранить состояния units; enable --now. Маскированные units требуют ручного решения.\n";
     if (action.kind == Kind::Sysctl)
         output += "\nПлан: сохранить текущие значения; создать отдельный /etc/sysctl.d/99-zz-hnight-" + action.id + ".conf; sysctl -w только указанных ключей.\n";
@@ -267,6 +321,11 @@ std::string Engine::apply(const Action& action) {
     const auto state = state_dir / (action.id + ".state");
     if (fs::exists(state) || fs::is_symlink(state)) throw std::runtime_error("Действие уже сохранено. Сначала undo " + action.id);
     Snapshot snapshot;
+    const bool irqbalance = action.id == "enable-irqbalance";
+    bool install_irqbalance = false;
+    Command install_command;
+    if (irqbalance && (fs::exists(irqbalance_file(*this)) || fs::is_symlink(irqbalance_file(*this))))
+        throw std::runtime_error("Конфиг уже существует: " + irqbalance_file(*this).string());
     if (!action.units.empty()) {
         const auto units = inspect_units(action.units, runner);
         const std::set<std::string> supported{"enabled", "enabled-runtime", "disabled", "static", "indirect", "masked", "masked-runtime", "alias"};
@@ -281,7 +340,19 @@ std::string Engine::apply(const Action& action) {
             if (action.kind == Kind::EnableUnits && unit.enabled.starts_with("masked")) throw std::runtime_error("Сначала вручную разберитесь с маской: " + name);
             snapshot.units[unit.id] = unit;
         }
-        if (snapshot.units.empty()) throw std::runtime_error("Ни один unit действия не установлен");
+        if (snapshot.units.empty()) {
+            if (!irqbalance) throw std::runtime_error("Ни один unit действия не установлен");
+            install_command = irqbalance_install_command(os_release);
+            install_irqbalance = true;
+            // Package installation may auto-start the daemon. Undo must leave a new service disabled/stopped.
+            snapshot.units["irqbalance.service"] = {"irqbalance.service", "loaded", "inactive", "disabled",
+                "/usr/lib/systemd/system/irqbalance.service", 0};
+        }
+    }
+    if (irqbalance) {
+        snapshot.irqbalance = true;
+        if (!install_irqbalance) snapshot.irqbalance_config = irqbalance_profile(*this);
+        safe_config_directory(irqbalance_file(*this).parent_path());
     }
     const auto persistent = sysctl_dir / ("99-zz-hnight-" + action.id + ".conf");
     if (!action.settings.empty()) {
@@ -311,7 +382,28 @@ std::string Engine::apply(const Action& action) {
     write_new(state, encode(action, snapshot)); // Persist rollback data before the first mutation.
     bool created_config = false;
     try {
-        for (const auto& [name, unit] : snapshot.units) {
+        if (install_irqbalance) {
+            checked(runner, install_command);
+            checked(runner, {"systemctl", "daemon-reload"});
+            const auto installed = inspect_units({"irqbalance.service"}, runner);
+            const auto found = installed.find("irqbalance.service");
+            if (found == installed.end() || found->second.load != "loaded" || found->second.enabled.starts_with("masked"))
+                throw std::runtime_error("После установки irqbalance.service не загружен или маскирован");
+            snapshot.irqbalance_config = irqbalance_profile(*this);
+            const auto pending_state = state_dir / (action.id + ".state.new");
+            write_new(pending_state, encode(action, snapshot));
+            fs::rename(pending_state, state);
+        }
+        if (irqbalance) {
+            write_new(irqbalance_file(*this), snapshot.irqbalance_config);
+            checked(runner, {"systemctl", "daemon-reload"});
+            checked(runner, {"systemctl", "enable", "irqbalance.service"});
+            checked(runner, {"systemctl", "restart", "irqbalance.service"});
+            const auto current = inspect_units({"irqbalance.service"}, runner);
+            const auto found = current.find("irqbalance.service");
+            if (found == current.end() || found->second.active != "active" || found->second.enabled != "enabled")
+                throw std::runtime_error("irqbalance не перешёл в active/enabled; проверьте условия unit и journalctl -u irqbalance");
+        } else for (const auto& [name, unit] : snapshot.units) {
             if (action.kind == Kind::DisableUnits) {
                 if (!unit.enabled.starts_with("masked")) checked(runner, {"systemctl", "disable", "--now", name});
                 else checked(runner, {"systemctl", "stop", name});
@@ -327,18 +419,24 @@ std::string Engine::apply(const Action& action) {
     } catch (const std::exception& failure) {
         const std::string original = failure.what();
         try {
-            if (!snapshot.units.empty()) restore_units(snapshot, runner);
+            if (irqbalance) restore_irqbalance(snapshot, *this);
+            else if (!snapshot.units.empty()) restore_units(snapshot, runner);
             restore_settings(snapshot, runner);
             if (created_config) fs::remove(persistent);
             fs::remove(state);
         } catch (const std::exception& rollback) {
             throw std::runtime_error(original + "\nОткат завершился ошибкой: " + rollback.what() +
-                                     "\nСнимок сохранён: " + state.string() + "; выполните undo после устранения причины.");
+                                     "\nСнимок сохранён: " + state.string() + "; выполните undo после устранения причины." +
+                                     (install_irqbalance ? "\nУстановленные пакеты автоматически не удаляются." : ""));
         }
-        throw std::runtime_error(original + "\nИсходное состояние восстановлено.");
+        throw std::runtime_error(original + "\nИсходное состояние восстановлено." +
+                                 (install_irqbalance ? "\nУстановленные пакеты автоматически не удаляются." : ""));
     }
     return "Применено: " + action.id + "\nСнимок: " + state.string() +
-        "\nОткат: sudo hnight undo " + action.id + " --apply\n";
+        "\nОткат: sudo hnight undo " + action.id + " --apply\n" +
+        (irqbalance ? std::string("irqbalance: постоянная балансировка, интервал 10 с, порог улучшения 25%; ") +
+            "штатный учёт NUMA/CPU isolation и пользовательские ограничения сохранены.\n" +
+            (install_irqbalance ? "Пакет irqbalance установлен; откат не удаляет пакеты.\n" : "") : "");
 }
 
 std::string Engine::undo(const Action& action) {
@@ -350,6 +448,12 @@ std::string Engine::undo(const Action& action) {
     if (lstat(state.c_str(), &status) != 0 || !S_ISREG(status.st_mode) || status.st_uid != geteuid() || (status.st_mode & 0022) != 0)
         throw std::runtime_error("Нет безопасного снимка для " + action.id);
     const auto snapshot = decode(action, read_text(state));
+    if (snapshot.irqbalance) {
+        restore_irqbalance(snapshot, *this);
+        fs::remove(state);
+        return "Профиль hnight для irqbalance удалён; исходные настройки запуска и состояние службы восстановлены. "
+            "Пакет irqbalance оставлен установленным.\n";
+    }
     const auto persistent = sysctl_dir / ("99-zz-hnight-" + action.id + ".conf");
     if (!snapshot.settings.empty()) {
         if (fs::exists(persistent) && read_text(persistent) != sysctl_file(effective_sysctl(action, snapshot)))

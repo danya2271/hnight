@@ -216,27 +216,40 @@ void save_config(const fs::path& path, const Config& config) {
     }
 }
 
-Host inspect_host() {
-    Host host;
-    host.family = "unknown";
-    host.name = "Linux";
+std::string distribution_family(const fs::path& os_release) {
     std::string id, like;
-    std::istringstream release(read_text("/etc/os-release"));
+    std::istringstream release(read_text(os_release));
     std::string line;
     while (std::getline(release, line)) {
         const auto equal = line.find('=');
         if (equal == std::string::npos) continue;
-        const auto key = line.substr(0, equal);
+        const auto key = trim(line.substr(0, equal));
         auto value = trim(line.substr(equal + 1));
-        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
-        if (key == "PRETTY_NAME") host.name = value;
+        if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'') && value.back() == value.front())
+            value = value.substr(1, value.size() - 2);
         if (key == "ID") id = value;
         if (key == "ID_LIKE") like = value;
     }
     std::istringstream families(id + " " + like);
     while (families >> line) {
-        if (line == "arch") { host.family = "arch"; break; }
-        if (line == "debian" || line == "ubuntu" || line == "linuxmint") host.family = "debian";
+        if (line == "arch") return "arch";
+        if (line == "debian" || line == "ubuntu" || line == "linuxmint") return "debian";
+    }
+    return "unknown";
+}
+
+Host inspect_host() {
+    Host host;
+    host.family = distribution_family();
+    host.name = "Linux";
+    std::istringstream release(read_text("/etc/os-release"));
+    std::string line;
+    while (std::getline(release, line)) {
+        if (!line.starts_with("PRETTY_NAME=")) continue;
+        auto value = trim(line.substr(12));
+        if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'') && value.back() == value.front())
+            value = value.substr(1, value.size() - 2);
+        host.name = value;
     }
     struct utsname system{};
     if (uname(&system) == 0) host.kernel = std::string(system.release) + " " + system.machine;

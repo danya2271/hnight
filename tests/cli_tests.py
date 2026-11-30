@@ -29,6 +29,8 @@ assert "Производительность | ОЗУ | Диск | UX" in action
 assert "ID | Категория |" in actions.stdout
 check(["show", "hypr-no-blur"], True, "Категория: Hyprland")
 check(["show", "cpu-performance"], True, "Категория: CPU")
+check(["plan", "enable-irqbalance"], True, "interval=10")
+check(["apply", "enable-irqbalance"], True, "Это предварительный просмотр; изменений нет.")
 check(["tui"], False, "TUI")
 check(["--unknown"], False)
 check(["apply"], False)

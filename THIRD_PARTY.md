@@ -42,7 +42,7 @@ revision `be36dd461fefd4eb887e7d71ed442b01e0d48c49`. Реализация hnight
 
 | Исходный файл | Использование в hnight |
 | --- | --- |
-| `configure_irqbalance.sh` | Включение установленного irqbalance, без установки пакетов/перезаписи IRQ-конфига |
+| `configure_irqbalance.sh` | Автоустановка irqbalance через pacman/apt-get и отдельный обратимый systemd-профиль: постоянный режим, интервал 10 с, migrateval=4; ручные запреты IRQ/CPU сохраняются |
 | `logrotate-setup.sh` | Включение штатного `logrotate.timer`, без пользовательского shell/postrotate |
 | `linux-vds-net-tweaks.sh` | Отдельное действие BBR с проверкой доступности в ядре |
 | `linux-gaming-net-tweaks.sh` | Отдельные MTU probing, TCP Fast Open, отключение автоприменения `extreme-nic-tune` |
