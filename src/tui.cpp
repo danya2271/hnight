@@ -92,7 +92,8 @@ int tui(Config config, fs::path config_path) {
             if (!edited || !state.available) state.chosen = state.applied;
         }
         update_count();
-        status = inspection_error.empty() ? "Состояния обновлены. Переключения выполнятся после «Применить»." : inspection_error;
+        status = "Список обновлён. " + (inspection_error.empty()
+            ? std::string("Переключения выполнятся после «Применить».") : inspection_error);
     };
     refresh();
     auto display = [&](const std::string& text, std::function<void()> continuation = {}) {

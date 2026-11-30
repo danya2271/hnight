@@ -86,7 +86,7 @@ try:
     read_until(fd, "Применить (2)", absent="Результат / план")
     # Refresh keeps pending choices; reset clears all unapplied changes.
     os.write(fd, b"\x1b[C\x1b[C\x1b[C\r")
-    read_until(fd, "Состояния обновлены.")
+    read_until(fd, "Список обновлён.")
     os.write(fd, b"\x1b[D\x1b[D\r")
     read_until(fd, "Выбор сброшен.")
     # An empty Apply is a no-op.
