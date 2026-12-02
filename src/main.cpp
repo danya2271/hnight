@@ -15,12 +15,17 @@ void help() {
         "  hnight show ID | plan ID          Description and live preview\n"
         "  hnight apply ID [--apply]         Preview; --apply changes the system\n"
         "  hnight undo ID [--apply]          Restore saved configuration/service state\n"
+        "  hnight profiles | profile ID     List workload profiles / preview their actions\n"
+        "  hnight persistent                Show hardware settings reapplied at boot\n"
+        "  hnight restore-tweaks --apply    Reapply saved hardware settings (boot service)\n"
         "  hnight clean [--system|--user] [--days N] [--keep N] [--apply]\n"
         "  hnight service status|enable|disable [--apply]\n"
         "  hnight --version | --help\n\n"
         "Options:\n"
         "  --config PATH    Strict key=value configuration (explicit file must exist)\n"
         "  --dry-run        Explicit preview, incompatible with --apply\n"
+        "  --set KEY=VALUE   Override a tunable parameter (repeatable)\n"
+        "  --persistent     Reapply this sysfs action at boot; default is runtime only\n"
         "  --days N         Age in days: 1..3650, default 7\n"
         "  --keep N         Pacman package versions to keep: 1..100, default 3\n\n"
         "Mutations require --apply or a TUI confirmation. Run system changes as root.\n"
@@ -57,6 +62,8 @@ int main(int argc, char** argv) {
     try {
         std::vector<std::string> positional;
         bool apply = false, dry = false, system = geteuid() == 0, scope_seen = false, explicit_config = false;
+        bool persistent = false;
+        std::map<std::string, std::string> parameters;
         int days = 0, keep = 0;
         fs::path config_path = default_config_path();
         for (int i = 1; i < argc; ++i) {
@@ -68,6 +75,13 @@ int main(int argc, char** argv) {
             if (arg == "--help" || arg == "-h") { help(); return 0; }
             if (arg == "--version" || arg == "-v") { std::cout << "hnight " HNIGHT_VERSION "\n"; return 0; }
             if (arg == "--apply") apply = true;
+            else if (arg == "--persistent") persistent = true;
+            else if (arg == "--set") {
+                const auto setting = next();
+                const auto equal = setting.find('=');
+                if (equal == std::string::npos || !parameters.emplace(setting.substr(0, equal), setting.substr(equal + 1)).second)
+                    throw std::runtime_error("--set: ожидается уникальный KEY=VALUE");
+            }
             else if (arg == "--dry-run") dry = true;
             else if (arg == "--config") { config_path = next(); explicit_config = true; }
             else if (arg == "--days") days = parse_number(next(), 1, 3650, "days");
@@ -82,13 +96,37 @@ int main(int argc, char** argv) {
         if (apply && dry) throw std::runtime_error("--apply и --dry-run несовместимы");
         const std::string command = positional.empty() ? "tui" : positional[0];
         const std::size_t expected = command == "show" || command == "plan" || command == "apply" ||
-            command == "undo" || command == "service" ? 2 : positional.empty() ? 0 : 1;
+            command == "undo" || command == "service" || command == "profile" ? 2 : positional.empty() ? 0 : 1;
         if (positional.size() != expected) throw std::runtime_error("Неверное число аргументов; см. hnight --help");
         if ((days || keep || scope_seen) && command != "clean") throw std::runtime_error("--days/--keep/--system/--user применимы только к clean");
         if (explicit_config && command != "clean" && command != "tui")
             throw std::runtime_error("--config применим только к clean и tui; служба всегда читает /etc/hnight/hnight.conf");
-        if (apply && command != "clean" && command != "apply" && command != "undo" && command != "service")
+        if ((persistent || !parameters.empty()) && command != "apply" && command != "plan" && command != "show")
+            throw std::runtime_error("--set/--persistent применимы только к apply/plan/show");
+        if (apply && command != "clean" && command != "apply" && command != "undo" && command != "service" && command != "restore-tweaks")
             throw std::runtime_error("--apply неприменим к этой команде");
+        if (command == "persistent") { std::cout << persistent_report(Engine{}); return 0; }
+        if (command == "restore-tweaks") {
+            if (!apply) { std::cout << persistent_report(Engine{}) << "Предварительный просмотр; добавьте --apply.\n"; return 0; }
+            const auto result = restore_persistent(Engine{});
+            std::cout << result.output;
+            return result.code;
+        }
+        if (command == "profiles") {
+            for (const auto& profile : profiles()) std::cout << profile.id << " — " << profile.title << '\n' << profile.description << '\n';
+            return 0;
+        }
+        if (command == "profile") {
+            const auto& profile = find_profile(positional[1]);
+            std::cout << profile.title << '\n' << profile.description << "\nПрофиль — редактируемая подборка; примените его в TUI (p).\n";
+            for (const auto& id : profile.actions) {
+                const auto& action = find_action(id);
+                std::cout << '\n' << describe(action);
+                try { std::cout << availability(action, run_command); }
+                catch (const std::exception& error) { std::cout << "Недоступно: " << error.what() << '\n'; }
+            }
+            return 0;
+        }
         if (command == "list") {
             std::cout << "ID | Категория | Производительность | ОЗУ | Диск | UX | Действие\n";
             for (const auto& category : action_categories())
@@ -112,7 +150,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (command == "show" || command == "plan" || command == "apply" || command == "undo") {
-            const auto& action = find_action(positional[1]);
+            auto action = find_action(positional[1]);
+            action.persistent = persistent;
+            action = configure_action(action, parameters);
             if (command == "undo") {
                 if (apply) std::cout << engine_for(action).undo(action);
                 else std::cout << "План отката: " << action.id << "\nСнимок " << engine_for(action).state_dir.string() << '/' << action.id

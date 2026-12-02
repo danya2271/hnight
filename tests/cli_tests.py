@@ -24,6 +24,11 @@ def check(args, success, contains=None):
 version = subprocess.check_output(["make", "--no-print-directory", "-s", "version"], text=True).strip()
 check(["--version"], True, "hnight " + version)
 check(["--help"], True, "--apply")
+check(["profiles"], True, "gaming")
+check(["profile", "server"], True, "Балансировка IRQ")
+check(["show", "vm-writeback-bounded", "--set", "background_mib=32", "--set", "dirty_mib=128"], True, "32 MiB")
+check(["plan", "io-ssd-readahead", "--set", "readahead=256", "--persistent"], True, "постоянно")
+check(["show", "vm-writeback-bounded", "--set", "background_mib=256", "--set", "dirty_mib=128"], False, "ниже общего")
 actions = check(["list"], True, "disable-cups")
 assert "Производительность | ОЗУ | Диск | UX" in actions.stdout
 assert "ID | Категория |" in actions.stdout
@@ -75,6 +80,7 @@ with tempfile.TemporaryDirectory(prefix="hnight-cli-") as temporary:
     assert (stage / "etc/hnight/hnight.conf").read_text() == "# existing config\ndays=21\n"
     assert (stage / "usr/lib/systemd/system/hnight.service").is_file()
     assert (stage / "usr/lib/systemd/system/hnight-clean.timer").is_file()
+    assert (stage / "usr/lib/systemd/system/hnight-tweaks.service").is_file()
     assert (stage / "usr/share/hnight/hnight.conf.example").is_file()
     assert (stage / "usr/share/licenses/hnight/THIRD_PARTY.md").is_file()
     subprocess.run([str(installed), "--version"], check=True, capture_output=True, timeout=10)
@@ -84,11 +90,12 @@ with tempfile.TemporaryDirectory(prefix="hnight-cli-") as temporary:
         # Validate against the built executable without installing it on the host.
         units = directory / "units"
         units.mkdir()
-        unit = Path("packaging/hnight.service").read_text()
-        (units / "hnight.service").write_text(unit.replace("/usr/bin/hnight ", binary + " "))
+        for name in ("hnight.service", "hnight-tweaks.service"):
+            unit = Path("packaging", name).read_text()
+            (units / name).write_text(unit.replace("/usr/bin/hnight ", binary + " "))
         shutil.copy("packaging/hnight-clean.timer", units)
         result = subprocess.run(
-            ["systemd-analyze", "verify", str(units / "hnight.service"), str(units / "hnight-clean.timer")],
+            ["systemd-analyze", "verify", str(units / "hnight.service"), str(units / "hnight-clean.timer"), str(units / "hnight-tweaks.service")],
             text=True, capture_output=True, timeout=30,
         )
         assert result.returncode == 0, result.stdout + result.stderr

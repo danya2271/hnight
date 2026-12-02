@@ -77,7 +77,23 @@ struct Action {
     std::string block_device_type = {};
     // Resource ceilings can be raised without lowering larger existing values.
     bool minimum_settings = false;
+    std::map<std::string, std::string> parameters = {};
+    bool persistent = false;
 };
+struct Parameter {
+    std::string name, label, default_value;
+    int minimum, maximum;
+    std::string unit, explanation;
+};
+std::vector<Parameter> action_parameters(const Action& action);
+Action configure_action(Action action, const std::map<std::string, std::string>& parameters);
+std::string parameter_report(const Action& action);
+struct Profile {
+    std::string id, title, description;
+    std::vector<std::string> actions;
+};
+const std::vector<Profile>& profiles();
+const Profile& find_profile(const std::string& id);
 const std::vector<Action>& catalog();
 const std::vector<std::string>& action_categories();
 const Action& find_action(const std::string& id);
@@ -90,7 +106,9 @@ struct Unit {
     std::string enabled;
     std::string fragment;
     std::uint64_t memory = 0;
+    std::string triggered_by = {}, triggers = {}, required_by = {}, wanted_by = {}, part_of = {};
 };
+std::string unit_report(const Unit& unit);
 std::map<std::string, Unit> inspect_units(const std::vector<std::string>& names, const Runner& runner);
 std::string availability(const Action& action, const Runner& runner);
 std::string plan_action(const Action& action, const Runner& runner);
@@ -103,12 +121,21 @@ struct Engine {
     fs::path sysfs_root = "/sys";
     fs::path os_release = "/etc/os-release";
     fs::path systemd_dir = "/etc/systemd/system";
+    fs::path boot_id_path = "/proc/sys/kernel/random/boot_id";
+    bool boot_replay = false;
     std::string apply(const Action& action);
     std::string undo(const Action& action);
 };
 Engine engine_for(const Action& action);
 Command irqbalance_install_command(const fs::path& os_release = "/etc/os-release");
-std::string irqbalance_profile(const Engine& engine);
+std::string irqbalance_profile(const Engine& engine, const Action& action = find_action("enable-irqbalance"));
+Action saved_action(const Action& action, const Engine& engine);
+std::string persistent_report(const Engine& engine);
+Result restore_persistent(const Engine& engine);
+fs::path persistent_path(const Action& action, const Engine& engine);
+void save_persistent(const Action& action, const Engine& engine);
+void check_persistent(const Action& action, const Engine& engine);
+void remove_persistent(const Action& action, const Engine& engine);
 fs::path user_state_path();
 void extend_catalog(std::vector<Action>& actions);
 void extend_more_catalog(std::vector<Action>& actions);

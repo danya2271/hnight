@@ -90,7 +90,7 @@ Command irqbalance_install_command(const fs::path& os_release) {
     throw std::runtime_error("Автоустановка irqbalance поддерживается на Arch и Debian/Ubuntu/Mint. Установите пакет вручную.");
 }
 
-std::string irqbalance_profile(const Engine& engine) {
+std::string irqbalance_profile(const Engine& engine, const Action& action) {
     const auto queried = engine.runner({"systemctl", "show", "--no-pager",
         "--property=ExecStart,Environment,EnvironmentFiles,UnsetEnvironment", "irqbalance.service"});
     if (queried.code != 0) throw std::runtime_error("Не удалось прочитать настройки irqbalance: " + queried.output);
@@ -183,6 +183,10 @@ std::string irqbalance_profile(const Engine& engine) {
         "ExecStart=\nExecStart=:";
     result += original.front();
     for (const auto& arg : preserved) result += " " + systemd_word(arg);
-    return result + " --foreground --interval=10 --migrateval=4\n";
+    auto value = [&](const std::string& name, const std::string& fallback) {
+        const auto found = action.parameters.find(name);
+        return found == action.parameters.end() ? fallback : found->second;
+    };
+    return result + " --foreground --interval=" + value("interval", "10") + " --migrateval=" + value("migrate", "4") + "\n";
 }
 } // namespace hnight

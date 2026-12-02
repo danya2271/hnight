@@ -37,29 +37,39 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
     app.TrackMouse(true);
     app.ForceHandleCtrlC(false);
     const auto host = inspect_host();
+    auto options = catalog();
     int tab = 0, selected = 0, log_selected = 0;
     std::vector<std::string> tabs{"Система", "Оптимизации", "Очистка", "systemd"};
     std::vector<std::string> entries;
-    for (const auto& action : catalog()) entries.push_back(action.title);
-    std::vector<std::size_t> visible(catalog().size());
+    for (const auto& action : options) entries.push_back(action.title);
+    std::vector<std::size_t> visible(options.size());
     std::iota(visible.begin(), visible.end(), 0);
     std::vector<std::string> categories{"Все"};
     categories.insert(categories.end(), action_categories().begin(), action_categories().end());
     std::vector<std::string> category_labels;
     for (const auto& name : categories) {
-        const auto count = name == "Все" ? catalog().size() :
-            static_cast<std::size_t>(std::count_if(catalog().begin(), catalog().end(),
+        const auto count = name == "Все" ? options.size() :
+            static_cast<std::size_t>(std::count_if(options.begin(), options.end(),
                 [&](const Action& action) { return action.category == name; }));
         category_labels.push_back(name + " (" + std::to_string(count) + ")");
     }
     int category = 0;
     int category_cursor = 0;
     bool category_open = false;
+    bool editor_open = false, profile_open = false;
+    std::vector<Parameter> editor_specs;
+    std::vector<std::string> editor_values;
+    std::vector<Component> editor_inputs;
+    std::size_t editor_index = 0;
+    bool editor_persistent = false;
+    std::string editor_error, editor_current;
+    auto editor_fields = Container::Vertical({});
+    std::function<void()> open_editor, open_profiles;
     std::string category_label = category_labels.front();
     std::string query;
     bool only_available = false;
-    std::vector<OptimizationSwitch> switches(catalog().size());
-    std::vector<Box> switch_boxes(catalog().size());
+    std::vector<OptimizationSwitch> switches(options.size());
+    std::vector<Box> switch_boxes(options.size());
     Box action_list_box;
     std::string apply_label = "Применить (0)";
     std::string status = "Просмотр доступен без root. Изменения — после подтверждения.";
@@ -88,13 +98,13 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
     };
     auto refresh = [&] {
         std::vector<std::string> names;
-        for (const auto& action : catalog()) if (!action.user_scope) names.insert(names.end(), action.units.begin(), action.units.end());
+        for (const auto& action : options) if (!action.user_scope) names.insert(names.end(), action.units.begin(), action.units.end());
         std::string inspection_error;
         try { units = inspect_units(names, run_command); }
         catch (const std::exception& error) { units.clear(); inspection_error = error.what(); }
         for (std::size_t i = 0; i < switches.size(); ++i) {
             auto& state = switches[i];
-            const auto& action = catalog()[i];
+            auto& action = options[i];
             const bool edited = state.chosen != state.applied;
             std::error_code error;
             const auto snapshot = fs::symlink_status(engine_for(action).state_dir / (action.id + ".state"), error);
@@ -102,6 +112,10 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
             state.applied = fs::is_regular_file(snapshot);
             state.available = action.kind != Kind::Manual;
             state.unavailable_reason.clear();
+            if (state.applied) {
+                try { action = saved_action(action, engine_for(action)); }
+                catch (const std::exception& failure) { state.unavailable_reason = failure.what(); }
+            }
             if (action.kind == Kind::Manual) state.unavailable_reason = "Справочная опция: автоматическое изменение недоступно.";
             else if (action.user_scope && geteuid() == 0)
                 state.unavailable_reason = "Настройка владельца сеанса: запустите hnight без sudo.";
@@ -138,8 +152,8 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
         visible.clear(); entries.clear();
         for (const auto& group : action_categories()) {
             if (category != 0 && group != categories[static_cast<std::size_t>(category)]) continue;
-            for (std::size_t i = 0; i < catalog().size(); ++i) {
-                const auto& action = catalog()[i];
+            for (std::size_t i = 0; i < options.size(); ++i) {
+                const auto& action = options[i];
                 if (action.category != group) continue;
                 if (only_available && !switches[i].available) continue;
                 if (!query.empty() && (action.title + " " + action.id + " " + action.description).find(query) == std::string::npos) continue;
@@ -188,9 +202,9 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
         auto& state = switches.at(index);
         if (!state.available) { status = state.unavailable_reason; return; }
         state.chosen = !state.chosen;
-        if (state.chosen && !catalog()[index].conflict_group.empty()) {
+        if (state.chosen && !options[index].conflict_group.empty()) {
             for (std::size_t i = 0; i < switches.size(); ++i)
-                if (i != index && catalog()[i].conflict_group == catalog()[index].conflict_group) switches[i].chosen = false;
+                if (i != index && options[i].conflict_group == options[index].conflict_group) switches[i].chosen = false;
         }
         update_count();
         status = "Не применено: " + std::to_string(changes().size()) + ". Выберите остальные опции и нажмите «Применить».";
@@ -206,27 +220,31 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
         if (!state.available) label |= dim;
         std::string switch_label = state.chosen ? "[ ВКЛ  ]" : "[ ВЫКЛ ]";
         Color shade = state.chosen ? Color::Green : Color::GrayLight;
-        if (!state.available) { switch_label = catalog()[index].kind == Kind::Manual ? "[ СПРАВКА ]" : "[ НЕДОСТ. ]"; shade = Color::GrayDark; }
+        if (!state.available) { switch_label = options[index].kind == Kind::Manual ? "[ СПРАВКА ]" : "[ НЕДОСТ. ]"; shade = Color::GrayDark; }
         auto control = text(switch_label) | color(shade) | reflect(switch_boxes[index]);
         if (entry.focused) control |= inverted;
         auto row = hbox({text(entry.active ? " › " : "   ") | color(Color::Cyan), label,
             text(changed ? " * " : "   ") | color(Color::Yellow), control, text(" ")});
         if (entry.focused) row |= focus;
         if (category == 0 && (entry.index == 0 ||
-            catalog()[visible[static_cast<std::size_t>(entry.index - 1)]].category != catalog()[index].category))
-            return vbox({text(" " + catalog()[index].category) | bold | color(Color::Cyan), row});
+            options[visible[static_cast<std::size_t>(entry.index - 1)]].category != options[index].category))
+            return vbox({text(" " + options[index].category) | bold | color(Color::Cyan), row});
         return row;
     };
     auto action_menu = Menu(&entries, &selected, action_option);
     auto selected_plan = [&](const std::vector<std::size_t>& indices) {
         std::string result = "Выбрано изменений: " + std::to_string(indices.size()) + "\n";
         for (const auto index : indices) {
-            const auto& action = catalog()[index];
+            const auto& action = options[index];
             result += "\n" + action.title + (switches[index].chosen ? " → ВКЛ\n" : " → ВЫКЛ (откат)\n");
             if (switches[index].chosen) result += describe(action);
             else result += describe(action) + "\nВосстановить прежние настройки из " +
                 (engine_for(action).state_dir / (action.id + ".state")).string() +
                 ". Завершённые сеансы/задачи не восстанавливаются.\n";
+            if (switches[index].chosen && !action.units.empty()) {
+                try { result += availability(action, run_command); }
+                catch (const std::exception& error) { result += std::string("Состояние служб недоступно: ") + error.what() + '\n'; }
+            }
         }
         return result;
     };
@@ -244,9 +262,14 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
         const auto indices = changes();
         if (indices.empty()) { status = "Нет выбранных изменений. Переключите нужные тумблеры."; return; }
         std::string summary = "Изменений: " + std::to_string(indices.size()) + "\n\n";
-        for (const auto index : indices)
-            summary += std::string(switches[index].chosen ? "ВКЛ  " : "ОТКАТ  ") + catalog()[index].title +
-                "\n" + catalog()[index].ux.description + '\n';
+        for (const auto index : indices) {
+            summary += std::string(switches[index].chosen ? "ВКЛ  " : "ОТКАТ  ") + options[index].title +
+                "\n" + options[index].ux.description + '\n' + parameter_report(options[index]);
+            if (!options[index].units.empty()) {
+                try { summary += availability(options[index], run_command); }
+                catch (const std::exception& error) { summary += std::string("Состояние служб недоступно: ") + error.what() + '\n'; }
+            }
+        }
         display(summary + "\nПосле подтверждения откроется очередь выполнения. Ошибка одного действия не мешает применению остальных.",
             [&, indices] { begin_batch(indices); });
     }); }, action_button_style);
@@ -256,22 +279,26 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
         status = "Выбор сброшен. Применённые настройки сохранены.";
     }, action_button_style);
     auto details = Button("Подробнее", [&] { guarded([&] {
-        if (!visible.empty()) display(plan_action(catalog().at(index_of_selection()), run_command));
+        if (!visible.empty()) display(plan_action(options.at(index_of_selection()), run_command));
     }); }, action_button_style);
     auto reload = Button("Обновить", [&] { refresh(); filter(); }, action_button_style);
+    auto configure = Button("Настроить", [&] { if (open_editor) open_editor(); }, action_button_style);
+    auto profile_button = Button("Профили", [&] { if (open_profiles) open_profiles(); }, action_button_style);
     int action_button_index = 0;
-    auto action_buttons = Container::Horizontal({apply, preview, reset, details, reload}, &action_button_index);
+    auto action_buttons = Container::Horizontal({apply, preview, reset, details, reload, configure, profile_button}, &action_button_index);
     Component search;
     Component category_menu;
     action_buttons |= CatchEvent([&](Event event) {
         if ((event == Event::TabReverse && action_button_index == 0) ||
-            (event == Event::Tab && action_button_index == 4) || event == Event::ArrowUp) {
+            (event == Event::Tab && action_button_index == 6) || event == Event::ArrowUp) {
             action_menu->TakeFocus();
             return true;
         }
         return false;
     });
     action_menu |= CatchEvent([&](Event event) {
+        if (event == Event::Character('e')) { open_editor(); return true; }
+        if (event == Event::Character('p')) { open_profiles(); return true; }
         if (event == Event::Character('/')) { search->TakeFocus(); return true; }
         if (event == Event::Character('c') || event == Event::Character("с")) {
             category_menu->TakeFocus(); return true;
@@ -340,7 +367,7 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
     });
     auto actions = Container::Vertical({category_menu, search, available_only, action_menu, action_buttons});
     auto actions_page = Renderer(actions, [&] {
-        const auto& action = catalog().at(index_of_selection());
+        const auto& action = options.at(index_of_selection());
         const auto& state = switches.at(index_of_selection());
         std::string current;
         std::set<std::string> counted;
@@ -365,7 +392,7 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
                 text("Показано: " + std::to_string(visible.size())) | dim}),
             hbox({text("Поиск: "), search->Render() | flex, text("  "), available_only->Render()}),
             text("ВКЛ — применить оптимизацию; ВЫКЛ — вернуть сохранённые настройки.") | dim,
-            text("Пробел — тумблер. c — категории. / — поиск. Tab — кнопки. * — выбор.") | dim,
+            text("Пробел — тумблер. e — настроить. p — профили. c — категории. / — поиск.") | dim,
             separator(),
             action_menu->Render() | vscroll_indicator | frame | flex | reflect(action_list_box),
             separator(),
@@ -436,7 +463,7 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
             paragraph("Дополнительно: sudo systemctl enable --now hnight-clean.timer — ежедневный запуск."),
             separator(), enable_service->Render(), disable_service->Render(), service_status->Render(),
             separator(), paragraph("Impact — CPU: low (фоновая очистка), ОЗУ: low (только на время запуска), Диск: high (зависит от кешей), UX: medium (может потребоваться повторная загрузка пакетов)."),
-            paragraph("Пакет pacman-contrib предоставляет paccache. Настройки служб и sysctl при загрузке не меняются.")
+            paragraph("hnight-tweaks.service отдельно повторяет только сохранённые аппаратные настройки при загрузке.")
         });
     });
     auto system_page = Renderer([&] {
@@ -569,6 +596,104 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
         }) | size(WIDTH, LESS_THAN, 46) | size(HEIGHT, LESS_THAN, 21) | border;
     });
     root_view |= Modal(category_dialog, &category_open);
+    auto editor_scope = Checkbox("Постоянно: повторять при загрузке", &editor_persistent);
+    auto editor_save = Button("Сохранить выбор", [&] {
+        try {
+            auto action = options.at(editor_index);
+            std::map<std::string, std::string> values;
+            for (std::size_t i = 0; i < editor_specs.size(); ++i) values[editor_specs[i].name] = editor_values[i];
+            action.persistent = editor_persistent;
+            options[editor_index] = configure_action(action, values);
+            switches[editor_index].unavailable_reason = tweak_unavailable(options[editor_index], engine_for(action));
+            if (options[editor_index].kind == Kind::Sysctl || options[editor_index].kind == Kind::Sysfs)
+                switches[editor_index].available = switches[editor_index].unavailable_reason.empty();
+            update_count();
+            editor_open = false;
+            status = "Параметры выбраны. Переключите тумблер и нажмите «Применить».";
+            action_menu->TakeFocus();
+        } catch (const std::exception& error) { editor_error = error.what(); }
+    }, action_button_style);
+    auto editor_defaults = Button("По умолчанию", [&] {
+        for (std::size_t i = 0; i < editor_specs.size(); ++i) editor_values[i] = editor_specs[i].default_value;
+        editor_persistent = false; editor_error.clear();
+    }, action_button_style);
+    auto editor_cancel = Button("Отмена", [&] { editor_open = false; action_menu->TakeFocus(); }, action_button_style);
+    auto editor_buttons = Container::Horizontal({editor_save, editor_defaults, editor_cancel});
+    auto editor_content = Container::Vertical({editor_fields,
+        Maybe(editor_scope, [&] { return options[editor_index].kind == Kind::Sysfs; }), editor_buttons});
+    auto editor_view = Renderer(editor_content, [&] {
+        Elements fields{text("Настройка параметров") | bold, paragraph(options[editor_index].title), separator(),
+            paragraph(editor_current) | dim | size(HEIGHT, LESS_THAN, 4)};
+        for (std::size_t i = 0; i < editor_specs.size(); ++i) {
+            const auto& spec = editor_specs[i];
+            fields.push_back(hbox({text(spec.label + ": "), editor_inputs[i]->Render() | size(WIDTH, EQUAL, 14),
+                text(" " + spec.unit + " [" + std::to_string(spec.minimum) + ".." + std::to_string(spec.maximum) + "]")}));
+            fields.push_back(paragraph(spec.explanation) | dim);
+        }
+        if (options[editor_index].kind == Kind::Sysfs) fields.push_back(editor_scope->Render());
+        if (!editor_error.empty()) fields.push_back(paragraph(editor_error) | color(Color::Red));
+        fields.push_back(separator()); fields.push_back(editor_buttons->Render());
+        return vbox(std::move(fields)) | size(WIDTH, LESS_THAN, 100) | size(HEIGHT, LESS_THAN, 30) | border;
+    });
+    open_editor = [&] {
+        if (visible.empty()) return;
+        editor_index = index_of_selection();
+        if (switches[editor_index].applied) { status = "Сначала выключите и примените откат, затем изменяйте параметры."; return; }
+        editor_specs = action_parameters(options[editor_index]);
+        if (editor_specs.empty() && options[editor_index].kind != Kind::Sysfs) {
+            status = "У этой опции нет редактируемых параметров."; return;
+        }
+        editor_values.clear(); editor_values.reserve(editor_specs.size());
+        for (const auto& spec : editor_specs) {
+            const auto found = options[editor_index].parameters.find(spec.name);
+            editor_values.push_back(found == options[editor_index].parameters.end() ? spec.default_value : found->second);
+        }
+        editor_fields->DetachAllChildren(); editor_inputs.clear();
+        for (auto& value : editor_values) {
+            auto input = Input(&value, "значение");
+            editor_inputs.push_back(input); editor_fields->Add(input);
+        }
+        editor_error.clear(); editor_persistent = options[editor_index].persistent;
+        try { editor_current = availability(options[editor_index], run_command); }
+        catch (const std::exception& error) { editor_current = error.what(); }
+        editor_open = true; editor_content->TakeFocus();
+    };
+    root_view |= Modal(editor_view, &editor_open);
+    std::vector<std::string> profile_labels;
+    for (const auto& profile : profiles()) profile_labels.push_back(profile.title);
+    int profile_selected = 0;
+    auto profile_menu = Menu(&profile_labels, &profile_selected);
+    auto stage_profile = [&] {
+        const auto& profile = profiles().at(static_cast<std::size_t>(profile_selected));
+        std::string report = profile.title + '\n' + profile.description + "\n\n";
+        for (const auto& id : profile.actions) {
+            const auto found = std::find_if(options.begin(), options.end(), [&](const Action& action) { return action.id == id; });
+            const auto index = static_cast<std::size_t>(found - options.begin());
+            if (found == options.end()) continue;
+            if (!switches[index].available) report += "Пропущено: " + found->title + " — " + switches[index].unavailable_reason + '\n';
+            else if (switches[index].chosen) report += "Уже выбрано: " + found->title + '\n';
+            else { toggle(index); report += "Выбрано: " + found->title + '\n'; }
+        }
+        update_count(); profile_open = false;
+        display(report + "\nПроверьте тумблеры, исключите ненужные пункты и нажмите «Применить».");
+    };
+    auto profile_choose = Button("Выбрать пункты", stage_profile, action_button_style);
+    auto profile_cancel = Button("Отмена", [&] { profile_open = false; action_menu->TakeFocus(); }, action_button_style);
+    auto profile_controls = Container::Horizontal({profile_choose, profile_cancel});
+    profile_menu |= CatchEvent([&](Event event) {
+        if (event == Event::Return) { stage_profile(); return true; }
+        if (event == Event::Tab) { profile_controls->TakeFocus(); return true; }
+        return false;
+    });
+    auto profile_content = Container::Vertical({profile_menu, profile_controls});
+    auto profile_view = Renderer(profile_content, [&] {
+        return vbox({text("Профили задач") | bold, separator(), profile_menu->Render(),
+            separator(), paragraph(profiles()[static_cast<std::size_t>(profile_selected)].description),
+            paragraph("Подборка заполнит тумблеры. Применение — отдельной кнопкой.") | dim,
+            separator(), profile_controls->Render()}) | size(WIDTH, LESS_THAN, 90) | border;
+    });
+    open_profiles = [&] { profile_open = true; profile_menu->TakeFocus(); };
+    root_view |= Modal(profile_view, &profile_open);
     begin_batch = [&](const std::vector<std::size_t>& indices) {
         if (batch_worker.joinable()) batch_worker.join();
         batch_steps.clear(); batch_titles.clear(); progress_selected = 0;
@@ -578,15 +703,16 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
             return switches[left].chosen < switches[right].chosen;
         });
         for (const auto index : ordered) {
-            batch_steps.push_back({catalog()[index].id, switches[index].chosen, StepStatus::Waiting, "Ожидает выполнения."});
-            batch_titles.push_back(std::string(switches[index].chosen ? "ВКЛ  " : "ОТКАТ  ") + catalog()[index].title);
+            batch_steps.push_back({options[index].id, switches[index].chosen, StepStatus::Waiting, "Ожидает выполнения."});
+            batch_titles.push_back(std::string(switches[index].chosen ? "ВКЛ  " : "ОТКАТ  ") + options[index].title);
         }
         stop_batch = false; batch_running = true; progress_shown = true;
         progress_menu->TakeFocus();
         const auto queue = batch_steps;
-        batch_worker = std::jthread([&, queue] {
-            BatchExecutor execute = executor ? executor : BatchExecutor{[](const std::string& id, bool enable) {
-                const auto& action = find_action(id);
+        const auto selected_options = options;
+        batch_worker = std::jthread([&, queue, selected_options] {
+            BatchExecutor execute = executor ? executor : BatchExecutor{[selected_options](const std::string& id, bool enable) {
+                const auto& action = *std::find_if(selected_options.begin(), selected_options.end(), [&](const Action& option) { return option.id == id; });
                 auto engine = engine_for(action);
                 return enable ? engine.apply(action) : engine.undo(action);
             }};
@@ -600,6 +726,10 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
         });
     };
     root_view |= CatchEvent([&](Event event) {
+        if (editor_open || profile_open) {
+            if (event == Event::Escape) { editor_open = false; profile_open = false; action_menu->TakeFocus(); return true; }
+            return false;
+        }
         if (event == Event::CtrlC) {
             if (batch_running) { stop_batch = true; return true; }
             app.Exit(); return true;

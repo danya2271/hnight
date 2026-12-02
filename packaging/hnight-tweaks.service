@@ -1,0 +1,18 @@
+[Unit]
+Description=hnight persistent hardware settings
+Documentation=https://github.com/danya2271/hnight
+After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service
+Before=multi-user.target
+ConditionDirectoryNotEmpty=/var/lib/hnight/persistent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hnight restore-tweaks --apply
+TimeoutStartSec=2min
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

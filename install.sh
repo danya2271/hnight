@@ -23,6 +23,7 @@ if [[ -z "$destdir" && "$EUID" -ne 0 ]]; then elevate=(sudo); fi
 "${elevate[@]}" install -Dm755 build/hnight "$destdir/usr/bin/hnight"
 "${elevate[@]}" install -Dm644 packaging/hnight.service "$destdir/usr/lib/systemd/system/hnight.service"
 "${elevate[@]}" install -Dm644 packaging/hnight-clean.timer "$destdir/usr/lib/systemd/system/hnight-clean.timer"
+"${elevate[@]}" install -Dm644 packaging/hnight-tweaks.service "$destdir/usr/lib/systemd/system/hnight-tweaks.service"
 "${elevate[@]}" install -Dm644 config/hnight.conf "$destdir/usr/share/hnight/hnight.conf.example"
 "${elevate[@]}" install -Dm644 LICENSE "$destdir/usr/share/licenses/hnight/LICENSE"
 "${elevate[@]}" install -Dm644 THIRD_PARTY.md "$destdir/usr/share/licenses/hnight/THIRD_PARTY.md"
@@ -38,3 +39,4 @@ if $enable_service; then
 fi
 echo "Installed: $destdir/usr/bin/hnight"
 echo "Configuration: $destdir/etc/hnight/hnight.conf (existing configuration preserved)"
+echo "Persistent tweaks: $destdir/usr/lib/systemd/system/hnight-tweaks.service (enabled after first persistent profile)"

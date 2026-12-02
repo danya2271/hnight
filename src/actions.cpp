@@ -75,6 +75,7 @@ struct Snapshot {
 std::string encode(const Action& action, const Snapshot& snapshot) {
     std::ostringstream output;
     output << "hnight-state-1 " << std::quoted(action.id) << '\n';
+    for (const auto& [name, value] : action.parameters) output << "parameter " << std::quoted(name) << ' ' << std::quoted(value) << '\n';
     for (const auto& [name, unit] : snapshot.units)
         output << "unit " << std::quoted(name) << ' ' << std::quoted(unit.enabled) << ' '
                << std::quoted(unit.active) << ' ' << std::quoted(unit.fragment) << '\n';
@@ -100,7 +101,9 @@ Snapshot decode(const Action& action, const std::string& data) {
             continue;
         }
         if (!(input >> std::quoted(key) >> std::quoted(value))) throw std::runtime_error("Обрезанный снимок");
-        if (type == "unit") {
+        if (type == "parameter") {
+            if (!action.parameters.contains(key) || action.parameters.at(key) != value) throw std::runtime_error("Неверный параметр снимка");
+        } else if (type == "unit") {
             Unit unit;
             unit.id = key;
             unit.enabled = value;
@@ -208,7 +211,7 @@ void restore_settings(const Snapshot& snapshot, const Runner& runner) {
 std::map<std::string, Unit> inspect_units(const std::vector<std::string>& names, const Runner& runner) {
     if (names.empty()) return {};
     Command command{"systemctl", "show", "--no-pager",
-        "--property=Id,Names,LoadState,ActiveState,UnitFileState,MemoryCurrent,FragmentPath"};
+        "--property=Id,Names,LoadState,ActiveState,UnitFileState,MemoryCurrent,FragmentPath,TriggeredBy,Triggers,RequiredBy,WantedBy,PartOf"};
     command.insert(command.end(), names.begin(), names.end());
     const auto result = runner(command);
     if (result.output.find("LoadState=") == std::string::npos)
@@ -238,6 +241,11 @@ std::map<std::string, Unit> inspect_units(const std::vector<std::string>& names,
         else if (key == "ActiveState") current.active = value;
         else if (key == "UnitFileState") current.enabled = value;
         else if (key == "FragmentPath") current.fragment = value;
+        else if (key == "TriggeredBy") current.triggered_by = value;
+        else if (key == "Triggers") current.triggers = value;
+        else if (key == "RequiredBy") current.required_by = value;
+        else if (key == "WantedBy") current.wanted_by = value;
+        else if (key == "PartOf") current.part_of = value;
         else if (key == "MemoryCurrent" && value != "[not set]") {
             try {
                 current.memory = std::stoull(value);
@@ -247,6 +255,17 @@ std::map<std::string, Unit> inspect_units(const std::vector<std::string>& names,
     }
     flush();
     return units;
+}
+
+std::string unit_report(const Unit& unit) {
+    std::string output = unit.id + ": " + unit.active + ", " + unit.enabled + '\n';
+    output += unit.memory ? "Память cgroup сейчас: " + format_bytes(unit.memory) + " (не гарантированная экономия).\n" :
+        "Память cgroup: нет доступного измерения.\n";
+    for (const auto& [label, value] : std::vector<std::pair<std::string, std::string>>{
+             {"Активируют socket/path/timer", unit.triggered_by}, {"Активирует", unit.triggers},
+             {"Требуют службу", unit.required_by}, {"Хотят службу", unit.wanted_by}, {"Часть", unit.part_of}})
+        if (!value.empty()) output += label + ": " + value + '\n';
+    return output;
 }
 
 std::string availability(const Action& action, const Runner& runner) {
@@ -264,8 +283,7 @@ std::string availability(const Action& action, const Runner& runner) {
             const auto found = units.find(name);
             if (found == units.end() || found->second.load == "not-found" || !counted.insert(found->second.id).second) continue;
             const auto& unit = found->second;
-            output += unit.id + ": " + unit.active + ", " + unit.enabled;
-            if (unit.memory > 0) output += ", cgroup RAM сейчас " + format_bytes(unit.memory);
+            output += unit_report(unit);
             if (local_unit(unit)) output += " (локальный unit: disable/stop без mask)";
             output += '\n';
         }
@@ -297,7 +315,9 @@ std::string plan_action(const Action& action, const Runner& runner) {
     if (action.id == "enable-irqbalance")
         output += "\nПлан: при отсутствии установить пакет irqbalance (pacman/apt-get); сохранить состояние службы; "
             "создать /etc/systemd/system/irqbalance.service.d/90-hnight.conf; "
-            "убрать oneshot/debug, задать interval=10 и migrateval=4; сохранить остальные аргументы и запреты CPU/IRQ; "
+            "убрать oneshot/debug, задать interval=" +
+            (action.parameters.contains("interval") ? action.parameters.at("interval") : "10") + " и migrateval=" +
+            (action.parameters.contains("migrate") ? action.parameters.at("migrate") : "4") + "; сохранить остальные аргументы и запреты CPU/IRQ; "
             "daemon-reload, enable и restart с проверкой active/enabled. ВЫКЛ удалит профиль и восстановит службу; пакет останется.\n";
     else if (action.kind == Kind::EnableUnits)
         output += "\nПлан: сохранить состояния units; enable --now. Маскированные units требуют ручного решения.\n";
@@ -305,10 +325,14 @@ std::string plan_action(const Action& action, const Runner& runner) {
         output += "\nПлан: сохранить текущие значения; создать отдельный /etc/sysctl.d/99-zz-hnight-" + action.id + ".conf; sysctl -w только указанных ключей.\n";
     if (extended_kind(action.kind))
         output += "\nПлан: сохранить каждое исходное значение; изменить только перечисленные параметры. ВЫКЛ восстановит снимок.\n";
+    if (action.persistent)
+        output += "Сохранить рецепт в /var/lib/hnight/persistent; включить hnight-tweaks.service для повторения при загрузке. "
+            "ВЫКЛ удаляет рецепт и восстанавливает значения текущей загрузки.\n";
     return output + "\nЭто предварительный просмотр; изменений нет.\n";
 }
 
-std::string Engine::apply(const Action& action) {
+std::string Engine::apply(const Action& requested) {
+    const auto action = configure_action(requested, requested.parameters);
     if (extended_kind(action.kind)) return apply_tweak(action, *this);
     root_check(require_root);
     if (action.kind == Kind::Manual) throw std::runtime_error("Это справочная запись; автоматического действия нет");
@@ -351,7 +375,7 @@ std::string Engine::apply(const Action& action) {
     }
     if (irqbalance) {
         snapshot.irqbalance = true;
-        if (!install_irqbalance) snapshot.irqbalance_config = irqbalance_profile(*this);
+        if (!install_irqbalance) snapshot.irqbalance_config = irqbalance_profile(*this, action);
         safe_config_directory(irqbalance_file(*this).parent_path());
     }
     const auto persistent = sysctl_dir / ("99-zz-hnight-" + action.id + ".conf");
@@ -375,8 +399,6 @@ std::string Engine::apply(const Action& action) {
         }
         const auto reason = tweak_unavailable(action, *this);
         if (!reason.empty()) throw std::runtime_error(reason);
-        if (action.id == "vm-map-count" && std::stoull(snapshot.settings.at("vm.max_map_count")) > 1048576)
-            throw std::runtime_error("Текущий max_map_count уже выше целевого; снижение лимита не требуется.");
     }
     const auto effective = effective_sysctl(action, snapshot);
     write_new(state, encode(action, snapshot)); // Persist rollback data before the first mutation.
@@ -389,7 +411,7 @@ std::string Engine::apply(const Action& action) {
             const auto found = installed.find("irqbalance.service");
             if (found == installed.end() || found->second.load != "loaded" || found->second.enabled.starts_with("masked"))
                 throw std::runtime_error("После установки irqbalance.service не загружен или маскирован");
-            snapshot.irqbalance_config = irqbalance_profile(*this);
+            snapshot.irqbalance_config = irqbalance_profile(*this, action);
             const auto pending_state = state_dir / (action.id + ".state.new");
             write_new(pending_state, encode(action, snapshot));
             fs::rename(pending_state, state);
@@ -434,12 +456,13 @@ std::string Engine::apply(const Action& action) {
     }
     return "Применено: " + action.id + "\nСнимок: " + state.string() +
         "\nОткат: sudo hnight undo " + action.id + " --apply\n" +
-        (irqbalance ? std::string("irqbalance: постоянная балансировка, интервал 10 с, порог улучшения 25%; ") +
+        (irqbalance ? std::string("irqbalance: постоянная балансировка; ") + parameter_report(action) +
             "штатный учёт NUMA/CPU isolation и пользовательские ограничения сохранены.\n" +
             (install_irqbalance ? "Пакет irqbalance установлен; откат не удаляет пакеты.\n" : "") : "");
 }
 
-std::string Engine::undo(const Action& action) {
+std::string Engine::undo(const Action& requested) {
+    const auto action = saved_action(requested, *this);
     if (extended_kind(action.kind)) return undo_tweak(action, *this);
     root_check(require_root);
     Lock lock(state_dir);

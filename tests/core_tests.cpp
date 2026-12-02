@@ -84,7 +84,10 @@ struct FakeSystem {
                 const auto& unit = units.at(name);
                 output << "Id=" << unit.id << "\nNames=" << name << ' ' << unit.id << "\nLoadState=" << unit.load
                        << "\nActiveState=" << unit.active << "\nUnitFileState=" << unit.enabled
-                       << "\nFragmentPath=" << unit.fragment << "\nMemoryCurrent=" << unit.memory << "\n\n";
+                       << "\nFragmentPath=" << unit.fragment << "\nMemoryCurrent=" << unit.memory
+                       << "\nTriggeredBy=" << unit.triggered_by << "\nTriggers=" << unit.triggers
+                       << "\nRequiredBy=" << unit.required_by << "\nWantedBy=" << unit.wanted_by
+                       << "\nPartOf=" << unit.part_of << "\n\n";
             }
             return {0, output.str()};
         }
@@ -601,6 +604,15 @@ void resource_limits() {
     expect(fake.settings == original, "Partial resource-limit failure restores all original values");
     expect(!fs::exists(config) && !fs::exists(instance.state_dir / "fs-inotify-ide.state"),
         "Resource-limit automatic rollback removes owned files");
+
+    fake.settings["vm.max_map_count"] = "2097152";
+    auto map_count = configure_action(find_action("vm-map-count"), {{"maps", "1048576"}});
+    instance.apply(map_count);
+    expect(fake.settings.at("vm.max_map_count") == "2097152" &&
+        read_text(instance.sysctl_dir / "99-zz-hnight-vm-map-count.conf").find("vm.max_map_count = 2097152") != std::string::npos,
+        "Map-count floor preserves a higher value in both runtime and persistent config");
+    instance.undo(find_action("vm-map-count"));
+    expect(fake.settings.at("vm.max_map_count") == "2097152", "Map-count undo preserves the higher original value");
 }
 
 void block_device_selection() {
@@ -727,6 +739,153 @@ void additional_desktop_settings() {
     instance.undo(find_action("hypr-no-drag-animations"));
     expect(hypr.at("misc:animate_manual_resizes") == "true", "Compound compositor undo restores originals");
 }
+
+void configurable_parameters_and_profiles() {
+    for (const auto& action : catalog()) {
+        for (const auto& spec : action_parameters(action)) {
+            expect(spec.minimum <= std::stoi(spec.default_value) && spec.maximum >= std::stoi(spec.default_value),
+                "Default tunable inside validated range");
+            if (action.id == "vm-writeback-bounded" && spec.name == "dirty_mib")
+                (void)configure_action(action, {{"background_mib", "1"}, {spec.name, std::to_string(spec.minimum)}});
+            else (void)configure_action(action, {{spec.name, std::to_string(spec.minimum)}});
+            rejects([&] { (void)configure_action(action, {{spec.name, std::to_string(spec.maximum + 1)}}); },
+                "Reject tunable above limit");
+            rejects([&] { (void)configure_action(action, {{spec.name, "3;rm -rf /"}}); }, "Reject nonnumeric tunable");
+        }
+    }
+    rejects([&] { (void)configure_action(find_action("enable-irqbalance"), {{"unknown", "1"}}); }, "Reject unknown tunable");
+    rejects([&] { (void)configure_action(find_action("vm-writeback-bounded"), {{"background_mib", "256"}, {"dirty_mib", "128"}}); },
+        "Validate coupled writeback thresholds");
+    auto invalid = find_action("tcp-fastopen");
+    invalid.persistent = true;
+    rejects([&] { (void)configure_action(invalid, {}); }, "Persistence switch only for sysfs");
+    std::set<std::string> profile_ids;
+    for (const auto& profile : profiles()) {
+        expect(profile_ids.insert(profile.id).second && !profile.actions.empty(), "Unique nonempty profile");
+        std::set<std::string> ids, conflicts;
+        for (const auto& id : profile.actions) {
+            const auto& action = find_action(id);
+            expect(ids.insert(id).second, "Profile actions not duplicated");
+            expect(action.kind != Kind::DisableUnits && action.kind != Kind::DisableUserUnits,
+                "Workload presets never silently disable services");
+            expect(action.conflict_group.empty() || conflicts.insert(action.conflict_group).second, "No conflicts inside preset");
+        }
+    }
+    Temp temp;
+    FakeSystem fake;
+    auto instance = engine(temp, fake);
+    fake.settings["vm.vfs_cache_pressure"] = "100";
+    instance.apply(configure_action(find_action("vm-cache-retention"), {{"pressure", "75"}}));
+    expect(fake.settings.at("vm.vfs_cache_pressure") == "75", "Custom sysctl applied");
+    expect(saved_action(find_action("vm-cache-retention"), instance).parameters.at("pressure") == "75", "Sysctl parameters persisted");
+    instance.undo(find_action("vm-cache-retention"));
+    expect(fake.settings.at("vm.vfs_cache_pressure") == "100", "Undo without --set restores custom sysctl snapshot");
+
+    instance.systemd_dir = temp.path / "systemd";
+    fake.units["irqbalance.service"] = unit("irqbalance.service", "disabled", "inactive");
+    const auto irq = configure_action(find_action("enable-irqbalance"), {{"interval", "30"}, {"migrate", "2"}});
+    instance.apply(irq);
+    expect(read_text(instance.systemd_dir / "irqbalance.service.d/90-hnight.conf").find("--interval=30 --migrateval=2") != std::string::npos,
+        "Custom irqbalance parameters applied");
+    expect(plan_action(irq, instance.runner).find("interval=30") != std::string::npos, "Plan shows selected irqbalance values");
+    instance.undo(find_action("enable-irqbalance"));
+    expect(fake.units.at("irqbalance.service").active == "inactive", "Custom irqbalance undo restores daemon");
+
+    fake.units["cups.service"] = unit("cups.service", "enabled", "active");
+    auto& cups = fake.units.at("cups.service");
+    cups.triggered_by = "cups.socket cups.path";
+    cups.required_by = "print-client.service";
+    cups.wanted_by = "multi-user.target";
+    const auto details = availability(find_action("disable-cups"), instance.runner);
+    expect(details.find("cups.socket cups.path") != std::string::npos && details.find("print-client.service") != std::string::npos &&
+        details.find("1.0 KiB") != std::string::npos, "Service preview includes socket dependencies and current memory");
+}
+
+void persistent_hardware_profiles() {
+    Temp temp;
+    FakeSystem fake;
+    fake.units["hnight-tweaks.service"] = unit("hnight-tweaks.service", "disabled", "inactive");
+    auto instance = engine(temp, fake);
+    instance.sysfs_root = temp.path / "sys";
+    instance.boot_id_path = temp.path / "boot-id";
+    put(instance.boot_id_path, "boot-one\n");
+    const auto policy = instance.sysfs_root / "devices/system/cpu/cpufreq/policy0";
+    put(policy / "scaling_governor", "schedutil\n");
+    put(policy / "scaling_available_governors", "schedutil performance powersave\n");
+    auto action = find_action("cpu-performance");
+    action.persistent = true;
+    instance.apply(action);
+    const auto state = instance.state_dir / "cpu-performance.state";
+    const auto recipe = persistent_path(action, instance);
+    expect(fs::exists(recipe) && fake.units.at("hnight-tweaks.service").enabled == "enabled", "Persistent action enables boot service");
+    expect(persistent_report(instance).find("cpu-performance") != std::string::npos, "Persistent recipes inspectable");
+    const auto first_snapshot = read_text(state);
+    expect(restore_persistent(instance).code == 0 && read_text(state) == first_snapshot, "Same boot replay preserves original snapshot");
+    put(instance.boot_id_path, "boot-two\n");
+    put(policy / "scaling_governor", "powersave\n");
+    expect(restore_persistent(instance).code == 0 && trim(read_text(policy / "scaling_governor")) == "performance", "Next boot replays settings");
+    expect(read_text(state).find("boot-two") != std::string::npos && read_text(state).find("powersave") != std::string::npos,
+        "New boot captures new baseline, not original boot values");
+    const auto valid = read_text(recipe);
+    put(recipe, "hnight-persistent-1 \"cpu-performance\"\nparameter \"unknown\" \"1\"\nend\n");
+    rejects([&] { instance.undo(find_action("cpu-performance")); }, "Malformed recipe rejected before undo");
+    expect(trim(read_text(policy / "scaling_governor")) == "performance" && fs::exists(state), "Failed preflight preserves running values");
+    put(recipe, valid);
+    put(instance.state_dir / "persistent/broken.conf", "broken");
+    instance.undo(find_action("cpu-performance"));
+    expect(trim(read_text(policy / "scaling_governor")) == "powersave" && !fs::exists(recipe), "Undo restores current boot, unaffected by unrelated bad recipe");
+
+    const auto disk = instance.sysfs_root / "block/nvme0n1";
+    put(disk / "queue/read_ahead_kb", "128\n");
+    put(disk / "queue/rotational", "0\n");
+    put(disk / "ro", "0\n");
+    fs::create_directories(disk / "device");
+    auto read_ahead = configure_action(find_action("io-ssd-readahead"), {{"readahead", "256"}});
+    read_ahead.persistent = true;
+    instance.apply(read_ahead);
+    expect(saved_action(find_action("io-ssd-readahead"), instance).parameters.at("readahead") == "256", "Custom hardware parameter persisted");
+    put(instance.boot_id_path, "boot-three\n");
+    put(disk / "queue/read_ahead_kb", "1024\n");
+    const auto replay = restore_persistent(instance);
+    expect(replay.code == 1 && replay.output.find("broken.conf") != std::string::npos &&
+        trim(read_text(disk / "queue/read_ahead_kb")) == "256", "Bad recipe does not prevent later valid recipe replay");
+    const auto original_recipe = read_text(persistent_path(read_ahead, instance));
+    put(persistent_path(read_ahead, instance), "hnight-persistent-1 \"io-ssd-readahead\"\nparameter \"readahead\" \"512\"\nend\n");
+    rejects([&] { instance.undo(find_action("io-ssd-readahead")); }, "External recipe change rejects undo");
+    expect(trim(read_text(disk / "queue/read_ahead_kb")) == "256", "Recipe conflict detected before runtime mutation");
+    put(persistent_path(read_ahead, instance), original_recipe);
+    instance.undo(find_action("io-ssd-readahead"));
+    expect(trim(read_text(disk / "queue/read_ahead_kb")) == "1024", "Undo custom readahead restores current boot baseline");
+    fs::remove(instance.state_dir / "persistent/broken.conf");
+
+    fake.fail_once = "'enable' 'hnight-tweaks.service'";
+    rejects([&] { instance.apply(action); }, "Boot service enable failure reported");
+    expect(!fs::exists(recipe) && !fs::exists(state), "Enable failure removes pending snapshot and recipe");
+    instance.apply(action);
+    put(instance.boot_id_path, "boot-four\n");
+    put(policy / "scaling_governor", "schedutil\n");
+    instance.undo(find_action("cpu-performance"));
+    expect(!fs::exists(recipe) && trim(read_text(policy / "scaling_governor")) == "schedutil", "Undo before new boot replay does not restore stale values");
+
+    fs::permissions(instance.state_dir / "persistent", fs::perms::group_write, fs::perm_options::add);
+    rejects([&] { instance.apply(action); }, "Writable recipe directory rejected");
+    expect(!fs::exists(recipe) && !fs::exists(state) &&
+        trim(read_text(policy / "scaling_governor")) == "schedutil", "Unsafe recipe directory rejected before runtime changes");
+    fs::permissions(instance.state_dir / "persistent", fs::perms::owner_all, fs::perm_options::replace);
+    instance.apply(action);
+    fs::permissions(recipe, fs::perms::others_write, fs::perm_options::add);
+    expect(restore_persistent(instance).code == 1, "Writable recipe file rejected on replay");
+    rejects([&] { instance.undo(action); }, "Writable recipe file rejected before undo");
+    expect(trim(read_text(policy / "scaling_governor")) == "performance", "Unsafe recipe file never permits runtime mutation");
+    fs::permissions(recipe, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
+    instance.undo(action);
+
+    fs::remove_all(instance.state_dir / "persistent");
+    fs::create_directories(temp.path / "outside");
+    fs::create_directory_symlink(temp.path / "outside", instance.state_dir / "persistent");
+    rejects([&] { instance.apply(action); }, "Symlinked recipe directory rejected");
+    expect(!fs::exists(temp.path / "outside/cpu-performance.conf"), "Never write persistent recipe through symlink");
+}
 } // namespace
 
 int main() {
@@ -744,6 +903,8 @@ int main() {
         block_device_selection();
         usb_runtime_profiles();
         additional_desktop_settings();
+        configurable_parameters_and_profiles();
+        persistent_hardware_profiles();
         std::cout << "PASS: " << assertions << " assertions (configuration, safe cleanup, transactional rollback, process execution)\n";
         return 0;
     } catch (const std::exception& error) {

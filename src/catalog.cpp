@@ -167,6 +167,7 @@ std::string describe(const Action& action) {
              {"Производительность", action.performance}, {"ОЗУ", action.ram}, {"Диск", action.disk}, {"UX", action.ux}})
         out << label << ": " << impact.level << " — " << impact.description << '\n';
     out << "Последствия: " << action.warning << "\nИсточник: " << action.source << '\n';
+    out << parameter_report(action);
     return out.str();
 }
 } // namespace hnight

@@ -1,0 +1,36 @@
+# Generated from the release source archive, including its SHA-256.
+pkgname=hnight
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Static terminal system tuner with reversible hardware and service settings'
+arch=('x86_64' 'aarch64')
+url='https://github.com/danya2271/hnight'
+license=('MIT')
+depends=('systemd' 'procps-ng')
+makedepends=('gcc' 'make' 'cmake' 'curl' 'binutils')
+checkdepends=('python' 'shellcheck')
+optdepends=('pacman-contrib: age-based package cache cleanup'
+            'irqbalance: hardware interrupt balancing (may be installed automatically)'
+            'gsettings-desktop-schemas: GNOME settings'
+            'kconfig: KDE Plasma settings'
+            'hyprland: Hyprland settings')
+backup=('etc/hnight/hnight.conf')
+options=('!strip')
+source=("$url/releases/download/v$pkgver/hnight-$pkgver-source.tar.gz")
+sha256sums=('@SHA256@')
+
+build() {
+    cd "$srcdir/hnight-$pkgver"
+    ./build.sh
+}
+
+check() {
+    cd "$srcdir/hnight-$pkgver"
+    make test
+}
+
+package() {
+    cd "$srcdir/hnight-$pkgver"
+    DESTDIR="$pkgdir" ./install.sh
+    install -Dm644 README.md "$pkgdir/usr/share/doc/hnight/README.md"
+}

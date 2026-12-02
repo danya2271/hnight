@@ -86,6 +86,20 @@ try:
     read_until(fd, "Категории оптимизаций")
     os.write(fd, b"\x1b[H\r")
     read_until(fd, f"[Все ({catalog_size})]", absent="Категории оптимизаций")
+    # Parameter editor and workload profiles open as informational modals; do
+    # not save or stage anything in this smoke test.
+    os.write(fd, b"/vm-writeback-bounded\r")
+    read_until(fd, "vm-writeback-bounded")
+    os.write(fd, b"e")
+    read_until(fd, "Настройка параметров")
+    os.write(fd, b"\x1b")
+    read_until(fd, "vm-writeback-bounded", absent="Настройка параметров")
+    os.write(fd, b"p")
+    read_until(fd, "Профили задач")
+    os.write(fd, b"\x1b")
+    read_until(fd, "vm-writeback-bounded", absent="Профили задач")
+    os.write(fd, b"/\x1b[F" + b"\x7f" * len("vm-writeback-bounded") + b"\r")
+    read_until(fd, "название или id")
     # Filter by ID, then stage two network options without touching the host.
     os.write(fd, b"/tcp-\r")
     read_until(fd, "tcp-bbr")
@@ -165,7 +179,7 @@ try:
     else:
         raise AssertionError("TUI did not exit after q")
     assert all(path.read_text() == original for path, original in original_sysctls.items()), "Staging choices must not mutate sysctls"
-    print("PASS: FTXUI categories, grouped options, filters, switches, progress continues after errors, empty search, resize; sysctls unchanged")
+    print("PASS: FTXUI categories, grouped options, parameter/profile modals, filters, switches, progress continues after errors, empty search, resize; sysctls unchanged")
 finally:
     os.close(fd)
     try:

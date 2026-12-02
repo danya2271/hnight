@@ -269,7 +269,9 @@ std::string tweak_details(const Action& action, const Engine& engine) {
     std::string result;
     for (const auto& [key, value] : targets(action, engine))
         result += key + ": " + get_value(action, engine, key) + " → " + value + '\n';
-    if (action.kind == Kind::Sysfs) result += "Срок действия: до перезагрузки или изменения другим менеджером питания.\n";
+    if (action.kind == Kind::Sysfs) result += action.persistent ?
+        "Срок действия: постоянно; hnight-tweaks.service повторяет настройку при загрузке. Другие менеджеры могут её переопределить.\n" :
+        "Срок действия: до перезагрузки или изменения другим менеджером питания.\n";
     if (action.kind == Kind::Hyprland) result += "Срок действия: текущий сеанс, до hyprctl reload. Файлы Hyprland не переписываются.\n";
     return result;
 }
@@ -285,7 +287,27 @@ std::string apply_tweak(const Action& action, const Engine& engine) {
     if (!reason.empty()) throw std::runtime_error(reason);
     Lock lock(engine.state_dir);
     const auto state = engine.state_dir / (action.id + ".state");
-    if (fs::exists(state) || fs::is_symlink(state)) throw std::runtime_error("Сначала выполните откат " + action.id);
+    const auto boot = action.kind == Kind::Sysfs ? trim(read_text(engine.boot_id_path)) : "";
+    bool replace_snapshot = false;
+    if (engine.boot_replay) {
+        check_persistent(action, engine);
+        if (!fs::exists(persistent_path(action, engine))) return "Профиль уже удалён: " + action.id + '\n';
+    }
+    if (fs::exists(state) || fs::is_symlink(state)) {
+        if (!engine.boot_replay || !action.persistent || fs::is_symlink(state))
+            throw std::runtime_error("Сначала выполните откат " + action.id);
+        const auto saved = saved_action(action, engine);
+        if (saved.parameters != action.parameters)
+            throw std::runtime_error("Постоянный профиль изменён; сначала выполните откат");
+        std::istringstream previous(read_text(state));
+        std::string format, id, lifetime;
+        int kind = -1;
+        previous >> format >> std::quoted(id) >> kind >> std::quoted(lifetime);
+        if (format != "hnight-tweak-1" || kind != static_cast<int>(Kind::Sysfs))
+            throw std::runtime_error("Неверный снимок аппаратной настройки");
+        if (lifetime == boot) return "Уже применено в текущей загрузке: " + action.id + '\n';
+        replace_snapshot = true; // Replace atomically only after all preflight checks.
+    }
     if (!action.conflict_group.empty()) {
         for (const auto& other : catalog())
             if (other.id != action.id && other.conflict_group == action.conflict_group && fs::exists(engine.state_dir / (other.id + ".state")))
@@ -295,28 +317,46 @@ std::string apply_tweak(const Action& action, const Engine& engine) {
     std::map<std::string, std::string> before;
     std::ostringstream data;
     const auto lifetime = action.kind == Kind::Hyprland ? environment("HYPRLAND_INSTANCE_SIGNATURE") :
-        action.kind == Kind::Sysfs ? trim(read_text("/proc/sys/kernel/random/boot_id")) : "";
+        action.kind == Kind::Sysfs ? boot : "";
     data << "hnight-tweak-1 " << std::quoted(action.id) << ' ' << static_cast<int>(action.kind)
          << ' ' << std::quoted(lifetime) << '\n';
+    for (const auto& [name, value] : action.parameters)
+        data << std::quoted("parameter") << ' ' << std::quoted(name) << ' ' << std::quoted(value) << '\n';
     for (const auto& [key, value] : desired) {
         before[key] = get_value(action, engine, key);
         data << std::quoted(key) << ' ' << std::quoted(before[key]) << ' ' << std::quoted(value) << '\n';
     }
     data << "end\n";
     const auto text = data.str();
-    const int fd = open(state.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    const auto snapshot_target = replace_snapshot ? fs::path(state.string() + ".new") : state;
+    const int fd = open(snapshot_target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) throw std::runtime_error("Не удалось создать снимок");
     const auto written = write(fd, text.data(), text.size());
     const bool ok = written >= 0 && static_cast<std::size_t>(written) == text.size() && fsync(fd) == 0;
     close(fd);
-    if (!ok) { fs::remove(state); throw std::runtime_error("Ошибка сохранения снимка"); }
+    if (!ok) { fs::remove(snapshot_target); throw std::runtime_error("Ошибка сохранения снимка"); }
+    if (replace_snapshot) {
+        std::error_code error;
+        fs::rename(snapshot_target, state, error);
+        if (error) {
+            fs::remove(snapshot_target);
+            throw std::runtime_error("Не удалось заменить снимок текущей загрузки: " + error.message());
+        }
+    }
     std::vector<std::string> attempted;
+    bool recipe_created = false;
     try {
+        if (action.persistent && !engine.boot_replay) {
+            save_persistent(action, engine);
+            recipe_created = true;
+            (void)checked(engine, {"systemctl", "enable", "hnight-tweaks.service"});
+        }
         for (const auto& [key, value] : desired) { attempted.push_back(key); set_value(action, engine, key, value); }
     } catch (const std::exception& failure) {
         const std::string original = failure.what();
         try {
             for (auto it = attempted.rbegin(); it != attempted.rend(); ++it) set_value(action, engine, *it, before.at(*it));
+            if (recipe_created) remove_persistent(action, engine);
             fs::remove(state);
         } catch (const std::exception& rollback) {
             throw std::runtime_error(original + "\nОшибка отката: " + rollback.what() + "\nСнимок сохранён для undo.");
@@ -324,7 +364,9 @@ std::string apply_tweak(const Action& action, const Engine& engine) {
         throw std::runtime_error(original + "\nИсходные значения восстановлены.");
     }
     return "Применено: " + action.title + (action.kind == Kind::KConfig ? reload_kde(engine) : "\n") +
-        (action.kind == Kind::Sysfs ? "До перезагрузки; другие менеджеры питания могут переопределить профиль.\n" : "");
+        (action.kind == Kind::Sysfs ? (action.persistent ?
+            "Постоянно: hnight-tweaks.service повторит настройку при загрузке. Другие менеджеры могут переопределить её.\n" :
+            "До перезагрузки; другие менеджеры питания могут переопределить профиль.\n") : "");
 }
 
 std::string undo_tweak(const Action& action, const Engine& engine) {
@@ -349,6 +391,11 @@ std::string undo_tweak(const Action& action, const Engine& engine) {
     while (input >> std::quoted(key)) {
         if (key == "end") { complete = true; break; }
         if (!(input >> std::quoted(old) >> std::quoted(desired))) throw std::runtime_error("Обрезанный снимок");
+        if (key == "parameter") {
+            if (!action.parameters.contains(old) || action.parameters.at(old) != desired)
+                throw std::runtime_error("Неверный параметр в снимке");
+            continue;
+        }
         if (action.kind == Kind::Sysfs) {
             const auto relative = fs::path(key).lexically_relative(engine.sysfs_root);
             if (relative.empty() || relative.is_absolute() || relative.string().starts_with("..")) throw std::runtime_error("Снимок ссылается вне sysfs");
@@ -368,10 +415,12 @@ std::string undo_tweak(const Action& action, const Engine& engine) {
         fs::remove(state);
         return "Прежний сеанс Hyprland завершён. Удалён его runtime-снимок; текущий сеанс не менялся.\n";
     }
-    if (action.kind == Kind::Sysfs && session != trim(read_text("/proc/sys/kernel/random/boot_id"))) {
+    if (action.kind == Kind::Sysfs && session != trim(read_text(engine.boot_id_path))) {
+        remove_persistent(action, engine);
         fs::remove(state);
         return "Система уже перезагружена. Удалён снимок runtime-настроек предыдущей загрузки; оборудование не менялось.\n";
     }
+    if (action.kind == Kind::Sysfs) check_persistent(action, engine);
     // Check every persistent desktop key before mutating any of them.
     if (action.kind == Kind::GSettings || action.kind == Kind::KConfig) {
         for (const auto& [name, pair] : values) {
@@ -385,6 +434,7 @@ std::string undo_tweak(const Action& action, const Engine& engine) {
             throw std::runtime_error("Устройство отсутствует: " + name + ". Подключите его для полного отката.");
         set_value(action, engine, name, pair.first);
     }
+    remove_persistent(action, engine);
     fs::remove(state);
     return "Восстановлено: " + action.title + (action.kind == Kind::KConfig ? reload_kde(engine) : "\n");
 }

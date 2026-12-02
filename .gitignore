@@ -1,5 +1,7 @@
 /build/
 /.cache/
+/dist/
+__pycache__/
 *.o
 *.a
 *.d
