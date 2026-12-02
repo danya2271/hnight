@@ -110,6 +110,12 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
             const auto snapshot = fs::symlink_status(engine_for(action).state_dir / (action.id + ".state"), error);
             if (executor && error == std::errc::permission_denied) error.clear(); // Isolated UI driver never mutates the host.
             state.applied = fs::is_regular_file(snapshot);
+            std::error_code recipe_error;
+            if (action.kind == Kind::Sysfs) {
+                const auto recipe = fs::symlink_status(persistent_path(action, engine_for(action)), recipe_error);
+                if (executor && recipe_error == std::errc::permission_denied) recipe_error.clear();
+                state.applied = state.applied || fs::is_regular_file(recipe) || fs::is_symlink(recipe);
+            }
             state.available = action.kind != Kind::Manual;
             state.unavailable_reason.clear();
             if (state.applied) {
@@ -121,6 +127,8 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
                 state.unavailable_reason = "Настройка владельца сеанса: запустите hnight без sudo.";
             else if (error && error != std::errc::no_such_file_or_directory)
                 state.unavailable_reason = "Не удалось проверить сохранённое состояние. Запустите sudo hnight.";
+            else if (recipe_error && recipe_error != std::errc::no_such_file_or_directory)
+                state.unavailable_reason = "Не удалось проверить постоянный профиль.";
             else if (fs::is_symlink(snapshot))
                 state.unavailable_reason = "Файл состояния заменён ссылкой; проверьте его вручную.";
             else if (extended_kind(action.kind) || action.kind == Kind::Sysctl) {

@@ -379,8 +379,17 @@ std::string undo_tweak(const Action& action, const Engine& engine) {
     Lock lock(engine.state_dir);
     const auto state = engine.state_dir / (action.id + ".state");
     struct stat metadata{};
-    if (lstat(state.c_str(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
-        metadata.st_uid != geteuid() || (metadata.st_mode & 0022) != 0) throw std::runtime_error("Нет безопасного снимка для " + action.id);
+    if (lstat(state.c_str(), &metadata) != 0) {
+        if (errno != ENOENT || action.kind != Kind::Sysfs || !action.persistent)
+            throw std::runtime_error("Нет безопасного снимка для " + action.id);
+        check_persistent(action, engine);
+        const auto recipe = persistent_path(action, engine);
+        if (!fs::exists(recipe)) throw std::runtime_error("Нет безопасного снимка для " + action.id);
+        remove_persistent(action, engine);
+        return "Постоянный рецепт удалён: runtime-снимка нет, поэтому значения оборудования не менялись.\n";
+    }
+    if (!S_ISREG(metadata.st_mode) || metadata.st_uid != geteuid() || (metadata.st_mode & 0022) != 0)
+        throw std::runtime_error("Нет безопасного снимка для " + action.id);
     std::istringstream input(read_text(state));
     std::string format, id, session, key, old, desired;
     int kind = -1;

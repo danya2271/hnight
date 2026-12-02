@@ -87,7 +87,11 @@ void remove_persistent(const Action& action, const Engine& engine) {
 
 Action saved_action(const Action& action, const Engine& engine) {
     const auto path = engine.state_dir / (action.id + ".state");
-    if (!fs::exists(path)) return action;
+    if (!fs::exists(path)) {
+        const auto recipe = persistent_path(action, engine);
+        if (fs::exists(recipe) || fs::is_symlink(recipe)) return read_recipe(recipe);
+        return action;
+    }
     safe_file(path);
     std::istringstream input(read_text(path));
     std::string format, id, key, old, desired;

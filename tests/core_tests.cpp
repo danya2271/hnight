@@ -867,6 +867,16 @@ void persistent_hardware_profiles() {
     instance.undo(find_action("cpu-performance"));
     expect(!fs::exists(recipe) && trim(read_text(policy / "scaling_governor")) == "schedutil", "Undo before new boot replay does not restore stale values");
 
+    put(policy / "scaling_governor", "schedutil\n");
+    instance.apply(action);
+    fs::remove(state); // Simulate a failed boot replay after its runtime snapshot was cleaned up.
+    const auto recipe_action = saved_action(find_action("cpu-performance"), instance);
+    expect(recipe_action.persistent && fs::exists(recipe), "Persistent recipe remains discoverable without a runtime snapshot");
+    expect(instance.undo(find_action("cpu-performance")).find("значения оборудования не менялись") != std::string::npos &&
+        !fs::exists(recipe) && trim(read_text(policy / "scaling_governor")) == "performance",
+        "Undo without a runtime snapshot removes only the persistent recipe");
+
+    put(policy / "scaling_governor", "schedutil\n");
     fs::permissions(instance.state_dir / "persistent", fs::perms::group_write, fs::perm_options::add);
     rejects([&] { instance.apply(action); }, "Writable recipe directory rejected");
     expect(!fs::exists(recipe) && !fs::exists(state) &&
