@@ -1,6 +1,7 @@
 #include "hnight/core.hpp"
 
 #include <ftxui/component/app.hpp>
+#include <ftxui/component/animation.hpp>
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/component_options.hpp>
 #include <ftxui/component/event.hpp>
@@ -22,6 +23,24 @@ struct OptimizationSwitch {
     bool chosen = false;
     bool available = false;
     std::string unavailable_reason;
+};
+
+class ProgressClock final : public ftxui::ComponentBase {
+public:
+    explicit ProgressClock(const bool* running) : running_(running) {}
+    std::size_t frame() const { return frame_; }
+
+private:
+    ftxui::Element OnRender() override { return ftxui::emptyElement(); }
+    void OnAnimation(ftxui::animation::Params&) override {
+        if (!*running_) return;
+        if (++ticks_ % 5 == 0) ++frame_;
+        ftxui::animation::RequestAnimationFrame();
+    }
+
+    const bool* running_;
+    std::size_t frame_ = 0;
+    unsigned ticks_ = 0;
 };
 
 ftxui::Element impact_badge(const std::string& label, const Impact& value) {
@@ -493,7 +512,8 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
         }
         return false;
     });
-    auto root = Container::Vertical({tabs_menu, pages});
+    auto progress_clock = Make<ProgressClock>(&batch_running);
+    auto root = Container::Vertical({tabs_menu, pages, progress_clock});
     auto root_view = Renderer(root, [&] {
         return vbox({
             hbox({text(" hnight " HNIGHT_VERSION) | bold | color(Color::Cyan),
@@ -572,8 +592,11 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
             detail = batch_steps.at(static_cast<std::size_t>(progress_selected)).detail;
             if (detail.size() > 280) detail = detail.substr(0, 280) + "…";
         }
+        const bool has_current = batch_running && !batch_titles.empty();
         return vbox({
             text(batch_running ? "Применение выбранных настроек" : failed ? "Выполнение завершено с ошибками" : "Выполнение завершено") | bold,
+            has_current ? hbox({spinner(3, progress_clock->frame()) | color(Color::Cyan) | bold,
+                text(" Текущий шаг: " + batch_titles.at(static_cast<std::size_t>(progress_selected)))}) : text(""),
             hbox({gauge(fraction) | flex | color(failed ? Color::Red : Color::Cyan),
                 text("  " + std::to_string(finished) + " / " + std::to_string(batch_steps.size()))}),
             text("Готово: " + std::to_string(complete) + "   Ошибки: " + std::to_string(failed) + "   Пропущено: " + std::to_string(skipped)),
@@ -715,6 +738,7 @@ int tui(Config config, fs::path config_path, BatchExecutor executor) {
             batch_titles.push_back(std::string(switches[index].chosen ? "ВКЛ  " : "ОТКАТ  ") + options[index].title);
         }
         stop_batch = false; batch_running = true; progress_shown = true;
+        animation::RequestAnimationFrame();
         progress_menu->TakeFocus();
         const auto queue = batch_steps;
         const auto selected_options = options;

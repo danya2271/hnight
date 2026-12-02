@@ -23,7 +23,7 @@ original_sysctls = {path: path.read_text() for path in sysctl_paths}
 pending_output = bytearray()
 
 
-def read_until(fd, marker, timeout=12, absent=None, columns=None):
+def read_until(fd, marker, timeout=12, absent=None, columns=None, different_from=None):
     output = bytearray()
     deadline = time.monotonic() + timeout
     expected = marker.encode()
@@ -35,7 +35,7 @@ def read_until(fd, marker, timeout=12, absent=None, columns=None):
             frame = bytes(pending_output[:end])
             del pending_output[:end]
             output = frame
-            if expected not in frame or (absent and absent.encode() in frame):
+            if expected not in frame or (absent and absent.encode() in frame) or frame == different_from:
                 continue
             if columns and len(screen_lines(frame)[0]) != columns:
                 continue
@@ -141,6 +141,13 @@ try:
     read_until(fd, "Проверка плана и подтверждение")
     os.write(fd, b"\t\r")
     read_until(fd, "Применение выбранных настроек")
+    animated_frame = read_until(fd, "Текущий шаг:")
+    next_frame = read_until(fd, "Текущий шаг:", different_from=animated_frame)
+    def spinner_value(frame):
+        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", frame.decode("utf-8", errors="replace"))
+        row = next(line for line in text.splitlines() if "Текущий шаг:" in line)
+        return row.split("Текущий шаг:", 1)[0].strip()
+    assert spinner_value(animated_frame) != spinner_value(next_frame), "Progress spinner must advance while an action runs"
     completed = read_until(fd, "Выполнение завершено с ошибками")
     assert "Готово: 2" in completed.decode() and "Ошибки: 1" in completed.decode(), "Action after failure must still succeed"
     assert "Пропущено: 0" in completed.decode(), "Errors must not skip later actions"
